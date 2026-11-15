@@ -34,7 +34,7 @@ if "%EXE_FILE%"=="" (
     echo [ERROR] 未找到 ctyun-pro-windows-x64.exe 或 ctyun-pro.exe！
     echo 请将本脚本与下载的 exe 程序放在同一个文件夹下。
     echo.
-    echo 下载地址: https://github.com/Lei-rr/ctyun-pro/releases/latest
+    echo 下载地址: https://github.com/myedunote/ctyun-pro/releases/latest
     echo.
     pause
     exit /b 1
@@ -46,7 +46,7 @@ echo.
 echo ====================================================
 echo 服务已在后台运行，请勿关闭本窗口！
 echo 首次启动后，可在浏览器访问上面的控制台网址使用。
-echo 默认管理员密码: admin123
+echo 默认管理员密码: 未设置（免密访问，可在控制台设置）
 echo ====================================================
 echo.
 

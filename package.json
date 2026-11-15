@@ -2,6 +2,15 @@
   "name": "ctyun-pro",
   "version": "3.0.13",
   "description": "\u5929\u7ffc\u4e91\u7535\u8111\u591a\u8d26\u53f7\u96c6\u4e2d\u7ba1\u7406\u4e0e\u81ea\u52a8\u505a\u4efb\u52a1\u4fdd\u6d3b\u8fd0\u7ef4\u7cfb\u7edf (\u7eaf\u534f\u8bae\u7248)",
+  "license": "MIT",
+  "repository": {
+    "type": "git",
+    "url": "git+https://github.com/myedunote/ctyun-pro.git"
+  },
+  "homepage": "https://github.com/myedunote/ctyun-pro#readme",
+  "bugs": {
+    "url": "https://github.com/myedunote/ctyun-pro/issues"
+  },
   "type": "module",
   "workspaces": [
     "web"
@@ -14,7 +23,7 @@
     "dev:server": "tsx watch src/index.ts",
     "dev:web": "npm --workspace web run dev",
     "build": "npm run build:web && npm run build:embedded && npm run build:server",
-    "build:server": "rm -rf dist && esbuild src/index.ts --bundle --platform=node --format=esm --target=node20 --packages=external --outfile=dist/server.js",
+    "build:server": "node -e \"fs.rmSync('dist',{recursive:true,force:true})\" && esbuild src/index.ts --bundle --platform=node --format=esm --target=node20 --packages=external --outfile=dist/server.js",
     "build:web": "npm --workspace web run build",
     "build:embedded": "tsx scripts/build-embedded.ts",
     "build:bin": "npm run build:web && npm run build:embedded && mkdir -p dist && bun build --compile src/index.ts --outfile dist/ctyun-pro-linux-amd64 && bun build --compile --target=bun-linux-arm64 src/index.ts --outfile dist/ctyun-pro-linux-arm64 && bun build --compile --target=bun-windows-x64 src/index.ts --outfile dist/ctyun-pro-windows-x64.exe",

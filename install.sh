@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 # ==============================================================================
 # CTYUN-PRO Linux 原生二进制一键安装 & 开机自启守护脚本
-# GitHub: https://github.com/Lei-rr/ctyun-pro
+# GitHub: https://github.com/myedunote/ctyun-pro
 # ==============================================================================
 
 set -e
@@ -19,6 +19,8 @@ WORK_DIR="/opt/ctyun-pro"
 DATA_DIR="${WORK_DIR}/data"
 SERVICE_FILE="/etc/systemd/system/ctyun-pro.service"
 DEFAULT_PORT=3088
+REPO="${CTYUN_REPO:-myedunote/ctyun-pro}"
+BRANCH="${CTYUN_BRANCH:-main}"
 
 # 检查 root 权限
 if [ "$(id -u)" -ne 0 ]; then
@@ -65,7 +67,7 @@ esac
 echo -e "${BLUE}[1/4]${PLAIN} 检测到系统架构: ${GREEN}${ARCH}${PLAIN} (${ASSET_NAME})"
 
 # 下载可执行文件
-DOWNLOAD_URL="https://github.com/Lei-rr/ctyun-pro/releases/latest/download/${ASSET_NAME}"
+DOWNLOAD_URL="https://github.com/${REPO}/releases/latest/download/${ASSET_NAME}"
 echo -e "${BLUE}[2/4]${PLAIN} 正在从 GitHub 下载最新版本独立单文件..."
 echo -e "      下载地址: ${CYAN}${DOWNLOAD_URL}${PLAIN}"
 
@@ -131,5 +133,5 @@ echo -e "  停止服务:   ${GREEN}systemctl stop ctyun-pro${PLAIN}"
 echo -e "  重启服务:   ${GREEN}systemctl restart ctyun-pro${PLAIN}"
 echo -e "  查看状态:   ${GREEN}systemctl status ctyun-pro${PLAIN}"
 echo -e "  查看实时日志: ${GREEN}journalctl -u ctyun-pro -f${PLAIN}"
-echo -e "  一键卸载:   ${RED}curl -fsSL https://raw.githubusercontent.com/Lei-rr/ctyun-pro/main/install.sh | bash -s -- uninstall${PLAIN}"
+echo -e "  一键卸载:   ${RED}curl -fsSL https://raw.githubusercontent.com/${REPO}/${BRANCH}/install.sh | bash -s -- uninstall${PLAIN}"
 echo -e "====================================================\n"

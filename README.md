@@ -5,20 +5,23 @@
 _✨ 天翼云电脑多账号极轻量保活 · 智能自动任务 · 现代化 Web 运维控制台 ✨_
 
 <p align="center">
-  <a href="https://github.com/Lei-rr/ctyun-pro/releases/latest">
-    <img src="https://img.shields.io/github/v/release/Lei-rr/ctyun-pro?color=brightgreen&include_prereleases" alt="release">
+  <a href="https://github.com/myedunote/ctyun-pro/releases/latest">
+    <img src="https://img.shields.io/github/v/release/myedunote/ctyun-pro?color=brightgreen&include_prereleases" alt="release">
   </a>
-  <a href="https://github.com/Lei-rr/ctyun-pro/pkgs/container/ctyun-pro">
+  <a href="https://github.com/myedunote/ctyun-pro/actions/workflows/build.yml">
+    <img src="https://github.com/myedunote/ctyun-pro/actions/workflows/build.yml/badge.svg" alt="build">
+  </a>
+  <a href="https://github.com/myedunote/ctyun-pro/pkgs/container/ctyun-pro">
     <img src="https://img.shields.io/badge/docker-ghcr.io-blue?logo=docker" alt="docker pull">
   </a>
   <a href="https://nodejs.org/">
     <img src="https://img.shields.io/badge/node-%3E%3D20.0.0-brightgreen.svg" alt="node">
   </a>
-  <a href="https://github.com/Lei-rr/ctyun-pro/blob/main/LICENSE">
+  <a href="https://github.com/myedunote/ctyun-pro/blob/main/LICENSE">
     <img src="https://img.shields.io/badge/license-MIT-blue.svg" alt="license">
   </a>
-  <a href="https://github.com/Lei-rr/ctyun-pro/stargazers">
-    <img src="https://img.shields.io/github/stars/Lei-rr/ctyun-pro?color=yellow" alt="stars">
+  <a href="https://github.com/myedunote/ctyun-pro/stargazers">
+    <img src="https://img.shields.io/github/stars/myedunote/ctyun-pro?color=yellow" alt="stars">
   </a>
 </p>
 
@@ -27,6 +30,7 @@ _✨ 天翼云电脑多账号极轻量保活 · 智能自动任务 · 现代化 
   <a href="#功能特性">功能特性</a> •
   <a href="#核心亮点">核心亮点</a> •
   <a href="#部署教程">部署教程</a> •
+  <a href="#构建与发布">构建与发布</a> •
   <a href="#配置说明">配置说明</a> •
   <a href="#star-历史趋势">Star 历史趋势</a>
 </p>
@@ -57,9 +61,9 @@ _✨ 天翼云电脑多账号极轻量保活 · 智能自动任务 · 现代化 
 - 🎲 **拟真离散离线防风控**：内置全局并发门禁与请求间隔微抖动，多账号随机离散执行，消除批量机器人并发特征；
 - 🎁 **全自动积分策略兑换**：支持按周期策略自动兑换数据盘永久扩容包或时长包，资产收益全自动收拢入库。
 
-> 💡 **官方镜像地址**：
-> - **GitHub 官方源（海外/默认）**：`ghcr.io/lei-rr/ctyun-pro:latest`
-> - **阿里云高速源（国内推荐 ⚡）**：`crpi-kbafcu5p49r7b1k1.cn-hangzhou.personal.cr.aliyuncs.com/lei-rr/ctyun-pro:latest`
+> 💡 **镜像地址**：
+> - **GitHub 官方源（海外/默认）**：`ghcr.io/myedunote/ctyun-pro:latest`
+> - **国内加速**：可自行配置阿里云 ACR 等镜像仓库，工作流支持通过 `ACR_REGISTRY` / `ACR_NAMESPACE` / `ACR_USERNAME` / `ACR_PASSWORD` 自动推送，详见[构建与发布](#构建与发布)。
 
 ---
 
@@ -88,16 +92,13 @@ docker run -d \
   --restart unless-stopped \
   -p 3088:3088 \
   -v /data/ctyun-pro:/app/data \
-  ghcr.io/lei-rr/ctyun-pro:latest
+  ghcr.io/myedunote/ctyun-pro:latest
 ```
 
-> 💡 **国内服务器加速**：国内机器拉取 GitHub 较慢时，可直接替换为阿里云国内镜像：
-> ```bash
-> crpi-kbafcu5p49r7b1k1.cn-hangzhou.personal.cr.aliyuncs.com/lei-rr/ctyun-pro:latest
-> ```
-
-启动成功后，浏览器访问：`http://你的服务器IP:3088`  
+启动成功后，浏览器访问：`http://你的服务器IP:3088`
 - **默认管理密码**：默认免密直接访问（可在控制台「系统设置」中随时设置密码保护，或在启动容器时通过环境变量 `ADMIN_PASSWORD` 指定）
+
+> 💡 国内服务器如拉取 GHCR 较慢，可参考[构建与发布](#构建与发布)配置自己的阿里云 ACR 镜像源，或使用代理加速。
 
 ---
 
@@ -110,7 +111,7 @@ version: '3.8'
 
 services:
   ctyun-pro:
-    image: ghcr.io/lei-rr/ctyun-pro:latest
+    image: ghcr.io/myedunote/ctyun-pro:latest
     container_name: ctyun-pro
     restart: unless-stopped
     ports:
@@ -131,7 +132,7 @@ docker compose up -d
 适用于小内存 VPS 或无 Docker 环境的 Linux 宿主机：
 
 ```bash
-curl -fsSL https://raw.githubusercontent.com/Lei-rr/ctyun-pro/main/install.sh | bash
+curl -fsSL https://raw.githubusercontent.com/myedunote/ctyun-pro/main/install.sh | bash
 ```
 
 - 自动识别系统架构，下载单文件并自动注册为开机自启系统服务；
@@ -146,8 +147,34 @@ curl -fsSL https://raw.githubusercontent.com/Lei-rr/ctyun-pro/main/install.sh | 
 
 ### 方式四：Windows 桌面原生运行
 
-1. 前往 [GitHub Releases](https://github.com/Lei-rr/ctyun-pro/releases) 下载最新版本的 `ctyun-pro-windows-x64.exe`；
+1. 前往 [GitHub Releases](https://github.com/myedunote/ctyun-pro/releases) 下载最新版本的 `ctyun-pro-windows-x64.exe`；
 2. 项目已贴心内置一键启动脚本 [`start-windows.bat`](start-windows.bat)：将脚本与 exe 放置于同一目录下，双击 `start-windows.bat` 即可自动完成数据目录初始化、环境配置并在默认浏览器中秒开控制台（`http://127.0.0.1:3088`）。
+
+---
+
+## 🏗️ 构建与发布
+
+仓库内置 GitHub Actions 工作流 [`.github/workflows/build.yml`](.github/workflows/build.yml)，无需本地环境即可产出全部发布物：
+
+| 触发条件 | 构建产物 | 发布行为 |
+|---|---|---|
+| push `main` / `dev` | 三平台独立二进制 + Docker 镜像 | 二进制上传 Actions Artifact；镜像推送 GHCR |
+| push tag `v*` | 三平台独立二进制 + Docker 镜像 | 自动创建 GitHub Release（含 `SHA256SUMS`）；镜像追加版本 tag |
+| PR → `main` | 三平台独立二进制 | 仅上传 Artifact，不推送镜像 |
+| `workflow_dispatch` | 三平台独立二进制 + Docker 镜像 | 手动触发，按当前 ref 推送 |
+
+- **二进制产物**：`ctyun-pro-linux-amd64`、`ctyun-pro-linux-arm64`、`ctyun-pro-windows-x64.exe`
+- **GHCR 镜像**：`ghcr.io/myedunote/ctyun-pro:latest`（main）、`:dev`（dev）、`:vX.Y.Z`（tag）
+- **可选阿里云 ACR**：在仓库 `Settings → Secrets and variables → Actions` 中配置后自动启用；未配置时自动跳过：
+  - Variables：`ACR_REGISTRY`（如 `registry.cn-hangzhou.aliyuncs.com`）、`ACR_NAMESPACE`
+  - Secrets：`ACR_USERNAME`、`ACR_PASSWORD`
+
+发布新版本：
+
+```bash
+git tag v3.0.14
+git push origin v3.0.14
+```
 
 ---
 
@@ -168,13 +195,13 @@ curl -fsSL https://raw.githubusercontent.com/Lei-rr/ctyun-pro/main/install.sh | 
 
 ## 🌟 Star 历史趋势
 
-[![Star History Chart](https://api.star-history.com/svg?repos=Lei-rr/ctyun-pro&type=Date)](https://github.com/Lei-rr/ctyun-pro/stargazers)
+[![Star History Chart](https://api.star-history.com/svg?repos=myedunote/ctyun-pro&type=Date)](https://github.com/myedunote/ctyun-pro/stargazers)
 
 ---
 
 ## 📄 开源许可证
 
-本项目基于 [MIT License](LICENSE) 开源发布。
+本项目基于 [MIT License](LICENSE) 开源发布。原 CTYUN-PRO 项目的版权归其原作者所有，二次开发与修改部分的版权归本仓库维护者所有，具体见 [LICENSE](LICENSE)。
 
 ---
 

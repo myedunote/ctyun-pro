@@ -1,7 +1,7 @@
 services:
   ctyun-pro:
     build: .
-    image: ghcr.io/lei-rr/ctyun-pro:latest
+    image: ghcr.io/myedunote/ctyun-pro:latest
     container_name: ctyun-pro
     restart: always
     ports:

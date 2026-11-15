@@ -1,0 +1,164 @@
+name: build-and-release
+
+on:
+  push:
+    branches:
+      - main
+      - dev
+    tags:
+      - 'v*'
+  pull_request:
+    branches:
+      - main
+  workflow_dispatch:
+
+concurrency:
+  group: build-and-release-${{ github.ref }}
+  cancel-in-progress: true
+
+env:
+  APP_NAME: ctyun-pro
+
+jobs:
+  binaries:
+    name: Build standalone binaries
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Set up Node.js
+        uses: actions/setup-node@v4
+        with:
+          node-version: 22
+          cache: npm
+
+      - name: Install Bun
+        uses: oven-sh/setup-bun@v2
+        with:
+          bun-version: latest
+
+      - name: Install dependencies
+        run: npm ci
+
+      - name: Build web assets
+        run: npm --workspace web run build
+
+      - name: Embed web assets
+        run: npx tsx scripts/build-embedded.ts
+
+      - name: Compile standalone binaries
+        run: |
+          set -euo pipefail
+          mkdir -p release-bin
+          bun build --compile src/index.ts --outfile "release-bin/${APP_NAME}-linux-amd64"
+          bun build --compile --target=bun-linux-arm64 src/index.ts --outfile "release-bin/${APP_NAME}-linux-arm64"
+          bun build --compile --target=bun-windows-x64 src/index.ts --outfile "release-bin/${APP_NAME}-windows-x64.exe"
+          chmod +x "release-bin/${APP_NAME}-linux-amd64" "release-bin/${APP_NAME}-linux-arm64"
+          cd release-bin
+          sha256sum \
+            "${APP_NAME}-linux-amd64" \
+            "${APP_NAME}-linux-arm64" \
+            "${APP_NAME}-windows-x64.exe" > SHA256SUMS
+
+      - name: Upload build artifacts
+        uses: actions/upload-artifact@v4
+        with:
+          name: ${{ env.APP_NAME }}-binaries
+          path: release-bin/*
+          if-no-files-found: error
+
+      - name: Publish GitHub Release
+        if: startsWith(github.ref, 'refs/tags/v')
+        uses: softprops/action-gh-release@v2
+        with:
+          files: release-bin/*
+          generate_release_notes: true
+        env:
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+
+  docker:
+    name: Build and push container image
+    if: github.event_name != 'pull_request'
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+      packages: write
+    env:
+      ACR_REGISTRY: ${{ vars.ACR_REGISTRY }}
+      ACR_NAMESPACE: ${{ vars.ACR_NAMESPACE }}
+      ACR_USERNAME: ${{ secrets.ACR_USERNAME }}
+      ACR_PASSWORD: ${{ secrets.ACR_PASSWORD }}
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Set up Docker Buildx
+        uses: docker/setup-buildx-action@v3
+
+      - name: Resolve image repositories
+        id: image
+        run: |
+          set -euo pipefail
+          REPO_LC="${GITHUB_REPOSITORY,,}"
+          REPO_NAME="${REPO_LC#*/}"
+          echo "ghcr=ghcr.io/${REPO_LC}" >> "$GITHUB_OUTPUT"
+          echo "acr=${ACR_REGISTRY}/${ACR_NAMESPACE}/${REPO_NAME}" >> "$GITHUB_OUTPUT"
+
+      - name: Log in to GHCR
+        uses: docker/login-action@v3
+        with:
+          registry: ghcr.io
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+
+      - name: Log in to Aliyun ACR (optional)
+        id: acr
+        if: env.ACR_REGISTRY != '' && env.ACR_NAMESPACE != '' && env.ACR_USERNAME != '' && env.ACR_PASSWORD != ''
+        run: |
+          set -euo pipefail
+          echo "$ACR_PASSWORD" | docker login "$ACR_REGISTRY" --username "$ACR_USERNAME" --password-stdin
+          echo "enabled=true" >> "$GITHUB_OUTPUT"
+
+      - name: Determine image list
+        id: repos
+        env:
+          GHCR_IMAGE: ${{ steps.image.outputs.ghcr }}
+          ACR_IMAGE: ${{ steps.image.outputs.acr }}
+          ACR_ENABLED: ${{ steps.acr.outputs.enabled }}
+        run: |
+          set -euo pipefail
+          IMAGES="${GHCR_IMAGE}"
+          if [ "${ACR_ENABLED}" = "true" ]; then
+            IMAGES="${IMAGES}"$'\n'"${ACR_IMAGE}"
+          fi
+          {
+            echo "images<<EOF"
+            echo "${IMAGES}"
+            echo "EOF"
+          } >> "$GITHUB_OUTPUT"
+
+      - name: Extract metadata
+        id: meta
+        uses: docker/metadata-action@v5
+        with:
+          images: ${{ steps.repos.outputs.images }}
+          tags: |
+            type=raw,value=latest,enable=${{ github.ref == 'refs/heads/main' || startsWith(github.ref, 'refs/tags/v') }}
+            type=raw,value=dev,enable=${{ github.ref == 'refs/heads/dev' }}
+            type=ref,event=tag
+            type=sha,format=short,prefix=sha-
+
+      - name: Build and push
+        uses: docker/build-push-action@v6
+        with:
+          context: .
+          file: ./Dockerfile
+          push: true
+          provenance: false
+          tags: ${{ steps.meta.outputs.tags }}
+          labels: ${{ steps.meta.outputs.labels }}
+          cache-from: type=gha
+          cache-to: type=gha,mode=max

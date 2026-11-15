@@ -6,7 +6,7 @@ WORKDIR /app
 COPY package*.json ./
 COPY web/package*.json ./web/
 
-RUN npm install
+RUN npm ci
 
 COPY . .
 

@@ -1,0 +1,12 @@
+.git
+.github
+node_modules
+**/node_modules
+dist
+**/dist
+release-bin
+data
+src/embedded-web.ts
+*.log
+*.bak*
+.DS_Store
