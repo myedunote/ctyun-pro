@@ -1,5 +1,6 @@
 import { Protocol } from '../clink/protocol.js';
 import { EncryptedSession } from './encrypted-session.js';
+import { CtYunSessionExpiredError, isSessionExpiredBody } from './errors.js';
 import { safeFetch , errorText } from '../infra/http.js';
 
 export interface ChallengeData {
@@ -271,7 +272,14 @@ export class CtYunClient {
       body,
     });
     const json = (await res.json()) as T;
-    return this.encryptedSession.decryptResponse<T>(json);
+    // 官方「登录态失效」为 HTTP 200 + body code=40010，必须显式抛出，否则会被上层当作正常响应。
+    // 注意：加密通道开启时响应体是 { edata: '...' }，须先解密再判定，否则这里的检查永远不会命中。
+    const decrypted = this.encryptedSession.decryptResponse<T>(json);
+    if (isSessionExpiredBody(json) || isSessionExpiredBody(decrypted)) {
+      const body = (isSessionExpiredBody(decrypted) ? decrypted : json) as { msg?: string; code?: number };
+      throw new CtYunSessionExpiredError(body.msg, body.code);
+    }
+    return decrypted;
   }
 
   /**

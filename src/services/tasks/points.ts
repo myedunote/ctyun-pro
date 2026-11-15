@@ -1,4 +1,5 @@
 import type { CtYunClient } from '../../ctyun/client.js';
+import { CtYunSessionExpiredError, isSessionExpiredBody, isSessionExpiredError } from '../../ctyun/errors.js';
 import { safeFetch } from '../../infra/http.js';
 
 export type TaskType = 'chat' | 'hang' | 'login' | 'other';
@@ -184,7 +185,11 @@ export class PointsTask {
         { headers: client.getHeaders() },
       );
       if (pointRes.status === 200) {
-        const pointJson = (await pointRes.json()) as { code: number; data?: any[] };
+        const pointJson = (await pointRes.json()) as { code: number; msg?: string; data?: any[] };
+        // 40010 必须在过滤 code===0 之前识别，否则会被静默降级成「0 积分」
+        if (isSessionExpiredBody(pointJson)) {
+          throw new CtYunSessionExpiredError(pointJson.msg, pointJson.code);
+        }
         if (pointJson.code === 0 && Array.isArray(pointJson.data)) {
           const valid = pointJson.data.filter((p) => !p.willOutDate);
           // 按积分类型聚合 totalPoints (对齐官方 pointsList computed)
@@ -228,7 +233,9 @@ export class PointsTask {
           }
         }
       }
-    } catch {}
+    } catch (e) {
+      if (isSessionExpiredError(e)) throw e;
+    }
 
     const tasks: TaskItem[] = [];
     try {
@@ -237,7 +244,10 @@ export class PointsTask {
         { headers: client.getHeaders() },
       );
       if (taskRes.status === 200) {
-        const taskJson = (await taskRes.json()) as { code: number; data?: any[] };
+        const taskJson = (await taskRes.json()) as { code: number; msg?: string; data?: any[] };
+        if (isSessionExpiredBody(taskJson)) {
+          throw new CtYunSessionExpiredError(taskJson.msg, taskJson.code);
+        }
         if (taskJson.code === 0 && Array.isArray(taskJson.data)) {
           for (const t of taskJson.data) {
             const taskDefId = Number(t.taskDefId || 0);
@@ -268,7 +278,9 @@ export class PointsTask {
           }
         }
       }
-    } catch {}
+    } catch (e) {
+      if (isSessionExpiredError(e)) throw e;
+    }
 
     return {
       generalPoints,
@@ -311,6 +323,9 @@ export class PointsTask {
       data?: { list?: PointDetailItem[]; total?: number; isLastPage?: boolean } | PointDetailItem[];
     };
     if (json.code !== 0) {
+      if (isSessionExpiredBody(json)) {
+        throw new CtYunSessionExpiredError(json.msg, json.code);
+      }
       throw new Error(json.msg || `查询积分明细失败 (Code ${json.code})`);
     }
 

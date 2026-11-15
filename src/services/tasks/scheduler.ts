@@ -1,4 +1,5 @@
 import { getRandomScheduleTime } from '../../config.js';
+import { isSessionExpiredError, looksLikeSessionExpired } from '../../ctyun/errors.js';
 import type { Logger } from '../../infra/logger.js';
 import { TaskRunner } from './runner.js';
 import { RewardRedeemService } from '../reward/service.js';
@@ -137,7 +138,11 @@ export class TaskScheduler {
               this.profileManager.notifyStatusChange();
             } catch (e) {
               const errMsg = errorText(e);
-              const isAuthError = /token|expire|登录过期|未登录|auth|401|403|凭证/i.test(errMsg);
+              // 官方 40010「当前登录信息已过期，请重新登录」必须归入鉴权失败分支，
+              // 否则会被当成网络抖动走 3 次退避重试，白白空转一整个上午（2026-11-15 上海账号即此情形）。
+              const isAuthError = isSessionExpiredError(e)
+                || looksLikeSessionExpired(errMsg)
+                || /token|expire|登录过期|未登录|auth|401|403|凭证/i.test(errMsg);
 
               if (isAuthError) {
                 // 凭据过期/失效：今日直接标记跳过，禁止高频无效重试，避免轰炸与封号
@@ -148,13 +153,8 @@ export class TaskScheduler {
                 acc.taskConfig = tConf;
                 this.profileManager.saveToDisk();
                 this.logger.addLog('warn', `登录凭证已失效，停止今日重试，请重新登录: ${errMsg}`, { account: name });
-                if (this.profileManager.webhookUrl) {
-                  NotifyService.sendNotification(
-                    this.profileManager.webhookUrl,
-                    `天翼云电脑 - [${name}] 登录凭证失效`,
-                    `自动任务执行失败：登录凭证已过期或失效，已停止今日自动调度，请重新登录账号。\n错误详情: ${errMsg}`,
-                  ).catch(() => {});
-                }
+                // 状态置 login_needed + 去重推送告警（与云电脑列表拉取失败共用同一入口）
+                this.profileManager.markSessionExpired(name, errMsg);
               } else {
                 // 偶发网络异常：引入退避重试（每天最多重试 3 次，每次重试至少退避 15 分钟）
                 const currentAttempts = (tConf.retryDate === today ? (tConf.retryCount || 0) : 0) + 1;
@@ -270,7 +270,15 @@ export class TaskScheduler {
             const latest = await this.profileManager.getAvailableRewards(name);
             resolvedReward = latest.find((i) => Number(i.prodId) === Number(rConf.targetProdId)) ?? null;
           } catch (e) {
-            this.logger.addLog('warn', `兑换前获取最新商品列表失败，跳过本次自动兑换: ${errorText(e)}`, { account: name });
+            const catalogErrMsg = errorText(e);
+            // 登录态失效(40010)：借不到任何有效登录态，标记后锁定当日兑换，避免每分钟反复请求官方接口
+            if (isSessionExpiredError(e) || looksLikeSessionExpired(catalogErrMsg)) {
+              this.profileManager.markSessionExpired(name, catalogErrMsg);
+              rConf.lastRedeemDate = today;
+              this.profileManager.saveToDisk();
+              continue;
+            }
+            this.logger.addLog('warn', `兑换前获取最新商品列表失败，跳过本次自动兑换: ${catalogErrMsg}`, { account: name });
             continue;
           }
           if (!resolvedReward) {
@@ -301,6 +309,7 @@ export class TaskScheduler {
           }
 
           let redeemSuccess = false;
+          let sessionExpired = false;
           let lastRedeemMsg = '';
           for (let attempt = 1; attempt <= 3; attempt++) {
             try {
@@ -362,6 +371,16 @@ export class TaskScheduler {
               break;
             } catch (e) {
               lastRedeemMsg = errorText(e);
+              // 登录态失效(40010)：重试与退避都不可能成功，立即熔断并标记该账号需重新登录
+              if (isSessionExpiredError(e) || looksLikeSessionExpired(lastRedeemMsg)) {
+                this.logger.addLog('warn', `兑换终止 (登录态已失效，停止重试): ${lastRedeemMsg}`, { account: name });
+                this.profileManager.markSessionExpired(name, lastRedeemMsg);
+                rConf.lastRedeemDate = today;
+                this.profileManager.saveToDisk();
+                this.redeemRetryStats.delete(name);
+                sessionExpired = true;
+                break;
+              }
               // 若官方明确返回积分不足，重试无法解决，直接终止重试，避免刷屏与无谓请求
               const isInsufficientPoints =
                 lastRedeemMsg.includes('积分不足') ||
@@ -401,7 +420,9 @@ export class TaskScheduler {
               lastRedeemMsg.includes('异常') ||
               lastRedeemMsg.includes('限制');
 
-            if (isInsufficientPoints || isRiskLimited) {
+            if (sessionExpired) {
+              // 登录态已失效：上面已标记账号状态并锁定当日兑换，不再进入跨周期退避重试
+            } else if (isInsufficientPoints || isRiskLimited) {
               const failTitle = isInsufficientPoints
                 ? '积分不足，跳过本次兑换'
                 : '触发安全风控保护，已熔断当日兑换';

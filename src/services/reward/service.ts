@@ -1,4 +1,9 @@
 import type { CtYunClient, OrderStatisticsQuery } from '../../ctyun/client.js';
+import {
+  CtYunSessionExpiredError,
+  isSessionExpiredBody,
+  isSessionExpiredError,
+} from '../../ctyun/errors.js';
 import { safeFetch , errorText } from '../../infra/http.js';
 import { PointsTask, POINT_TYPE } from '../tasks/points.js';
 
@@ -135,7 +140,12 @@ export class RewardRedeemService {
     try {
       const res = await safeFetch(url, { headers: client.getHeaders() });
       if (res.status === 200) {
-        const json = (await res.json()) as { code: number; data?: any[] };
+        const json = (await res.json()) as { code: number; msg?: string; data?: any[] };
+        // 官方登录态失效统一返回 HTTP 200 + code 40010：必须上抛，绝不能静默退化成「空目录」，
+        // 否则兑换器会把「会话失效」误判为「目标商品已下架」而白白放弃当日兑换
+        if (isSessionExpiredBody(json)) {
+          throw new CtYunSessionExpiredError(json.msg, json.code);
+        }
         if (json.code === 0 && Array.isArray(json.data)) {
           for (const mall of json.data) {
             for (const series of mall.series || []) {
@@ -185,7 +195,10 @@ export class RewardRedeemService {
           }
         }
       }
-    } catch {}
+    } catch (e) {
+      // 登录态失效不可吞掉：交由上层标记账号失效，其余网络异常仍按原逻辑降级
+      if (isSessionExpiredError(e)) throw e;
+    }
 
     return sortRewards(rewards);
   }
@@ -212,7 +225,9 @@ export class RewardRedeemService {
         const list = await RewardRedeemService.getAvailableRewards(client);
         const match = list.find((i) => Number(i.prodId) === numId);
         if (match) return match;
-      } catch {}
+      } catch (e) {
+        if (isSessionExpiredError(e)) throw e;
+      }
     }
     return undefined;
   }
@@ -393,6 +408,10 @@ export class RewardRedeemService {
 
     const resJson = (await res.json()) as { code: number; message?: string; msg?: string; data?: any };
     if (resJson.code !== 0) {
+      // 登录态失效优先识别：重试与退避都无意义，直接交给调度器熔断并标记重新登录
+      if (isSessionExpiredBody(resJson)) {
+        throw new CtYunSessionExpiredError(resJson.message || resJson.msg, resJson.code);
+      }
       const errDetail = resJson.message || resJson.msg || '未知错误';
       throw new Error(`官方兑换失败: ${errDetail}`);
     }

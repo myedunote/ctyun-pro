@@ -1,4 +1,5 @@
 import type { FastifyPluginAsync, FastifyRequest, FastifyReply } from 'fastify';
+import { SESSION_EXPIRED_CODE, isSessionExpiredError, looksLikeSessionExpired } from '../ctyun/errors.js';
 import { errorText } from '../infra/http.js';
 import type { ProfileManager } from '../core/profile-manager.js';
 import type { AccountConfig } from '../config.js';
@@ -44,6 +45,22 @@ export const taskRoutes: FastifyPluginAsync<{ manager: ProfileManager }> = async
     return acc;
   };
 
+  /**
+   * 任务类接口的统一错误出口
+   *
+   * 官方 40010「当前登录信息已过期，请重新登录」不是偶发网络错误：命中后把账号置为
+   * login_needed（前端已渲染琥珀色徽标与重新登录提示）并回传 errorCode，避免前端只看到
+   * 一句「查询积分明细失败」而不知道该重新登录。
+   */
+  const handleTaskError = (accountName: string, err: unknown, reply: FastifyReply) => {
+    const msg = errorText(err);
+    if (isSessionExpiredError(err) || looksLikeSessionExpired(msg)) {
+      manager.markSessionExpired(accountName, msg);
+      return sendError(reply, msg, 400, { errorCode: SESSION_EXPIRED_CODE, loginNeeded: true });
+    }
+    return sendError(reply, msg);
+  };
+
   // 1. 查询任务进度和积分信息
   fastify.get(
     '/api/profiles/:id/tasks',
@@ -54,8 +71,7 @@ export const taskRoutes: FastifyPluginAsync<{ manager: ProfileManager }> = async
         const data = await manager.getPointsAndTasks(acc.name);
         return sendSuccess(reply, data);
       } catch (err) {
-        const msg = errorText(err);
-        return sendError(reply, msg);
+        return handleTaskError(acc.name, err, reply);
       }
     },
   );
@@ -81,8 +97,7 @@ export const taskRoutes: FastifyPluginAsync<{ manager: ProfileManager }> = async
         });
         return sendSuccess(reply, data);
       } catch (err) {
-        const msg = errorText(err);
-        return sendError(reply, msg);
+        return handleTaskError(acc.name, err, reply);
       }
     },
   );
@@ -97,8 +112,7 @@ export const taskRoutes: FastifyPluginAsync<{ manager: ProfileManager }> = async
         const msg = await manager.manualAiChat(acc.name);
         return sendSuccess(reply, null, msg);
       } catch (err) {
-        const msg = errorText(err);
-        return sendError(reply, msg);
+        return handleTaskError(acc.name, err, reply);
       }
     },
   );

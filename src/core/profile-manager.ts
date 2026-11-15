@@ -637,6 +637,38 @@ export class ProfileManager {
     return task;
   }
 
+  /**
+   * 标记账号登录态失效（官方接口返回 code=40010）
+   *
+   * 统一入口：任务执行、积分查询、云电脑列表拉取任一环节发现登录态失效都走这里，
+   * 避免各调用点各写一套判断。同一账号仅在首次失效时推送一次 Webhook 告警（含 401/未登录
+   * 一类文案型鉴权失败），重新登录成功、列表拉取恢复或删除账号后自动解除去重标记。
+   * 注意：本方法只改状态与告警，不主动停止保活 Worker（clink 长连与签名接口无关）。
+   */
+  public markSessionExpired(accountName: string, reason?: string): void {
+    const state = this.store.states.get(accountName);
+    const detail = reason || '当前登录信息已过期，请重新登录（官方 code 40010）';
+
+    if (state) {
+      const changed = state.status !== 'login_needed';
+      state.status = 'login_needed';
+      state.lastError = detail;
+      if (changed) {
+        this.logger.addLog('warn', '账号登录态已失效，已跳过今日自动任务，请在控制台重新登录', { account: accountName });
+        this.notifyStatusChange();
+      }
+    }
+
+    if (this.webhookUrl && !this.expiredNotifiedAccounts.has(accountName)) {
+      this.expiredNotifiedAccounts.add(accountName);
+      NotifyService.sendNotification(
+        this.webhookUrl,
+        `天翼云电脑 - [${accountName}] 登录态失效告警`,
+        `账号: ${accountName}\n错误: ${detail}\n状态: 登录凭证已失效或被踢出（官方 code 40010），已跳过今日自动任务。\n请尽快登录 Web 控制台重新登录（或扫码登录）该账号！`,
+      ).catch(() => {});
+    }
+  }
+
   private async _doReloadDesktops(accountName: string): Promise<void> {
     const acc = this.store.accounts.get(accountName);
     const state = this.store.states.get(accountName);
@@ -657,24 +689,25 @@ export class ProfileManager {
         lowerMsg.includes('登录') ||
         lowerMsg.includes('token') ||
         lowerMsg.includes('401') ||
+        lowerMsg.includes('40010') ||
         lowerMsg.includes('过期') ||
         lowerMsg.includes('失效') ||
         lowerMsg.includes('重新登录');
       if (isAuthFailure) {
-        state.status = 'login_needed';
-        if (this.webhookUrl && !this.expiredNotifiedAccounts.has(accountName)) {
-          this.expiredNotifiedAccounts.add(accountName);
-          NotifyService.sendNotification(
-            this.webhookUrl,
-            `天翼云电脑 - [${accountName}] 登录态失效告警`,
-            `账号: ${accountName}\n错误: ${errMsg}\n状态: 登录凭证已失效或被踢出，已暂停自动任务。\n请尽快登录 Web 控制台重新扫码登录！`,
-          ).catch(() => {});
-        }
+        // 统一走登录态失效入口：置 login_needed + 去重告警（原内联逻辑已抽到 markSessionExpired）
+        this.markSessionExpired(accountName, errMsg);
       }
       return;
     }
 
     this.expiredNotifiedAccounts.delete(accountName);
+
+    // 会话已恢复（重新登录后或早期误标）：复位失效状态，避免徽标长期卡在「需重新登录」
+    if (state.status === 'login_needed' && acc.autoStart !== false) {
+      state.status = 'online';
+      state.lastError = '';
+      this.notifyStatusChange();
+    }
 
     if (!list || list.length === 0) {
       this.logger.addLog('warn', '该账号下未找到可用云电脑', { account: accountName });
@@ -719,6 +752,8 @@ export class ProfileManager {
     this.notifyStatusChange();
 
     if (config.loginInfo) {
+      // 重新登录成功：清除失效去重标记，保证下次失效仍能告警
+      this.expiredNotifiedAccounts.delete(name);
       void (async () => {
         try {
           await this.getPointsAndTasks(name);

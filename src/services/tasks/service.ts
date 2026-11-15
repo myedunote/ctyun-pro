@@ -1,4 +1,5 @@
 import type { CtYunClient } from '../../ctyun/client.js';
+import { CtYunSessionExpiredError, isSessionExpiredError, looksLikeSessionExpired } from '../../ctyun/errors.js';
 import { errorText } from '../../infra/http.js';
 import { getCstDateString } from '../../infra/time.js';
 import type { Logger } from '../../infra/logger.js';
@@ -41,7 +42,12 @@ export class TasksService {
       throw new Error('账号未登录，无法执行AI对话');
     }
     const res = await AiChatTask.execute(client);
-    this.host.logger.addLog('success', `AI 对话: ${res.message}`, { account: accountName });
+    // 登录态失效时 AiChatTask 返回失败对象（而非抛错），这里统一转成异常交给上层标记重新登录
+    if (!res.success && looksLikeSessionExpired(res.message)) {
+      this.host.logger.addLog('warn', `AI 对话: ${res.message}`, { account: accountName });
+      throw new CtYunSessionExpiredError(res.message);
+    }
+    this.host.logger.addLog(res.success ? 'success' : 'warn', `AI 对话: ${res.message}`, { account: accountName });
     setTimeout(() => {
       this.getPointsAndTasks(accountName)
         .then(() => this.host.notifyStatusChange())
@@ -159,25 +165,37 @@ export class TasksService {
 
   /** 获取积分商城商品目录（每次向官方实时拉取，不设本地兜底目录） */
   public async getAvailableRewards(accountName?: string): Promise<RewardItem[]> {
-    // 优先使用指定账号的登录态；其不可用时回退到任意已登录账号（商品目录与账号身份无关，仅借用登录态）
-    const named = accountName ? this.host.getClient(accountName) : undefined;
-    const targetAccount = named?.loginInfo
-      ? accountName
-      : this.host.getAccountNames().find((k) => !!this.host.getClient(k).loginInfo);
+    // 商品目录与账号身份无关，仅借用登录态：按「指定账号 → 其余已登录账号」依次尝试。
+    // 单个账号登录态失效(40010)不应拖垮整份目录；但若所有账号都失效必须上抛，
+    // 否则兑换器会把「会话失效」误判成「目标商品不在在售列表」而当日直接放弃。
+    const candidates: string[] = [];
+    if (accountName && this.host.getClient(accountName)?.loginInfo) {
+      candidates.push(accountName);
+    }
+    for (const k of this.host.getAccountNames()) {
+      if (k !== accountName && this.host.getClient(k)?.loginInfo) candidates.push(k);
+    }
 
-    if (targetAccount) {
+    let sessionError: unknown = null;
+    for (const candidate of candidates) {
       try {
-        const client = this.host.getClient(targetAccount);
-        if (client?.loginInfo) {
-          const fetched = await RewardRedeemService.getAvailableRewards(client);
-          if (fetched.length > 0) {
-            this.host.setRewardsCache(fetched);
-          }
+        const client = this.host.getClient(candidate);
+        const fetched = await RewardRedeemService.getAvailableRewards(client);
+        if (fetched.length > 0) {
+          this.host.setRewardsCache(fetched);
         }
+        return this.host.rewardsCache;
       } catch (err) {
+        if (isSessionExpiredError(err)) {
+          sessionError = err;
+          continue;
+        }
         this.host.logger.addLog('warn', `获取在线商品列表失败，返回当前缓存: ${errorText(err)}`, {});
+        return this.host.rewardsCache;
       }
     }
+
+    if (sessionError) throw sessionError;
     return this.host.rewardsCache;
   }
 

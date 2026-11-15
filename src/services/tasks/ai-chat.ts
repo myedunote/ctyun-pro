@@ -1,5 +1,6 @@
 import crypto from 'crypto';
 import type { CtYunClient } from '../../ctyun/client.js';
+import { CtYunSessionExpiredError, isSessionExpiredBody, isSessionExpiredError } from '../../ctyun/errors.js';
 import { safeFetch, errorText } from '../../infra/http.js';
 import { requestIpv4 } from '../../infra/ipv4.js';
 
@@ -88,6 +89,10 @@ export class AiChatTask {
       const ticketUrl = `${client.baseUrl}/api/auth/client/getTicket?service=${encodeURIComponent(serviceUrl)}`;
       const ticketRes = await safeFetch(ticketUrl, { headers: client.getHeaders() });
       const ticketJson = (await ticketRes.json()) as { code?: number; data?: { ticket?: string }; msg?: string };
+      // 登录态失效（40010）必须上抛：继续走 SSO 授权只会得到无意义的二次失败
+      if (isSessionExpiredBody(ticketJson)) {
+        throw new CtYunSessionExpiredError(ticketJson.msg, ticketJson.code);
+      }
       const ticket = ticketJson.data?.ticket;
 
       if (!ticket) {
@@ -253,6 +258,8 @@ export class AiChatTask {
         message: `官方AI对话已成功完成 (模型: ${keyModel}，提示词: "${prompt}")`,
       };
     } catch (err) {
+      // 登录态失效不属于「可重试的对话异常」，需原样上抛给调度器做停任务处理
+      if (isSessionExpiredError(err)) throw err;
       const msg = errorText(err);
       return { success: false, message: `AI对话交互异常: ${msg}` };
     }

@@ -1,4 +1,5 @@
 import { CtYunClient } from '../../ctyun/client.js';
+import { isSessionExpiredError } from '../../ctyun/errors.js';
 import { errorText } from '../../infra/http.js';
 import { AiChatTask } from './ai-chat.js';
 import { PointsTask, TASK_STATUS, type PointsSummary } from './points.js';
@@ -27,6 +28,8 @@ export class TaskRunner {
     try {
       taskSummary = await PointsTask.getPointsAndTasks(client);
     } catch (e) {
+      // 登录态失效：直接终止，不再空跑后续任务（否则会产生 0 积分、0 任务的假结果）
+      if (isSessionExpiredError(e)) throw e;
       results.push(`任务状态预查询失败: ${errorText(e)}`);
     }
 
@@ -53,6 +56,8 @@ export class TaskRunner {
             await new Promise((r) => setTimeout(r, 2000));
           }
         } catch (e) {
+          // 登录态失效：重试无意义，立即上抛
+          if (isSessionExpiredError(e)) throw e;
           const msg = errorText(e);
           if (attempt === 3) {
             results.push(`AI 对话异常: ${msg}`);
@@ -77,6 +82,7 @@ export class TaskRunner {
         return sum + (t.status === TASK_STATUS.DONE ? t.rewardPoints : 0);
       }, 0);
     } catch (e) {
+      if (isSessionExpiredError(e)) throw e;
       results.push(`积分汇总查询失败: ${errorText(e)}`);
     }
 
