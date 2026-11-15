@@ -241,6 +241,12 @@ export class TaskScheduler {
         }
 
         if (shouldRedeem) {
+          // 账号登录态已失效时直接跳过兑换：既不浪费请求，也不占用当日兑换窗口
+          // （重新登录并成功拉取云电脑列表后状态会复位为 online，当日仍可自动兑换）
+          if (this.profileManager.getAccountState(name)?.status === 'login_needed') {
+            continue;
+          }
+
           // 仿生抖动：多账号自动兑换引入 1~12 秒离散延迟，避免多账号同一秒向商城并发下单
           const redeemJitterMs = Math.floor(Math.random() * 11000) + 1000;
           await new Promise((r) => setTimeout(r, redeemJitterMs));
@@ -271,11 +277,10 @@ export class TaskScheduler {
             resolvedReward = latest.find((i) => Number(i.prodId) === Number(rConf.targetProdId)) ?? null;
           } catch (e) {
             const catalogErrMsg = errorText(e);
-            // 登录态失效(40010)：借不到任何有效登录态，标记后锁定当日兑换，避免每分钟反复请求官方接口
+            // 登录态失效(40010)：借不到任何有效登录态，标记后跳过（状态门禁会阻止后续重复尝试）
             if (isSessionExpiredError(e) || looksLikeSessionExpired(catalogErrMsg)) {
               this.profileManager.markSessionExpired(name, catalogErrMsg);
-              rConf.lastRedeemDate = today;
-              this.profileManager.saveToDisk();
+              this.logger.addLog('warn', `登录态已失效，跳过本次自动兑换: ${catalogErrMsg}`, { account: name });
               continue;
             }
             this.logger.addLog('warn', `兑换前获取最新商品列表失败，跳过本次自动兑换: ${catalogErrMsg}`, { account: name });
@@ -375,8 +380,6 @@ export class TaskScheduler {
               if (isSessionExpiredError(e) || looksLikeSessionExpired(lastRedeemMsg)) {
                 this.logger.addLog('warn', `兑换终止 (登录态已失效，停止重试): ${lastRedeemMsg}`, { account: name });
                 this.profileManager.markSessionExpired(name, lastRedeemMsg);
-                rConf.lastRedeemDate = today;
-                this.profileManager.saveToDisk();
                 this.redeemRetryStats.delete(name);
                 sessionExpired = true;
                 break;
@@ -419,9 +422,20 @@ export class TaskScheduler {
               lastRedeemMsg.includes('频繁') ||
               lastRedeemMsg.includes('异常') ||
               lastRedeemMsg.includes('限制');
+            // 本地前置拦截 (限购/库存/实名认证) 属业务终态：重试无意义，也不该推「风控/达上限」告警
+            // 注意须先于 isRiskLimited 判断，因为「限购拦截」文案里含「超出限制」会误命中风控
+            const isPrecheckBlocked =
+              lastRedeemMsg.includes('限购拦截') ||
+              lastRedeemMsg.includes('库存拦截') ||
+              lastRedeemMsg.includes('实名认证拦截');
 
             if (sessionExpired) {
-              // 登录态已失效：上面已标记账号状态并锁定当日兑换，不再进入跨周期退避重试
+              // 登录态已失效：上面已标记账号状态，状态门禁会阻止后续重复尝试，不再进入跨周期退避重试
+            } else if (isPrecheckBlocked) {
+              this.logger.addLog('warn', `兑换终止 (前置校验未通过，当日不再重试): ${lastRedeemMsg}`, { account: name });
+              rConf.lastRedeemDate = today;
+              this.profileManager.saveToDisk();
+              this.redeemRetryStats.delete(name);
             } else if (isInsufficientPoints || isRiskLimited) {
               const failTitle = isInsufficientPoints
                 ? '积分不足，跳过本次兑换'

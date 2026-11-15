@@ -280,6 +280,8 @@ export class RewardRedeemService {
           );
         }
       } catch (err) {
+        // 登录态失效必须上抛，否则会被当成「未实名通过」静默放行后续下单
+        if (isSessionExpiredError(err)) throw err;
         const msg = errorText(err);
         if (msg.includes('[实名认证拦截]')) throw err;
       }
@@ -304,6 +306,7 @@ export class RewardRedeemService {
         }
       }
     } catch (err) {
+      if (isSessionExpiredError(err)) throw err;
       const msg = errorText(err);
       if (msg.includes('[限购拦截]') || msg.includes('[库存拦截]')) throw err;
     }
@@ -322,6 +325,7 @@ export class RewardRedeemService {
         );
       }
     } catch (err) {
+      if (isSessionExpiredError(err)) throw err;
       const msg = errorText(err);
       if (msg.includes('[积分不足拦截]')) {
         throw err;
@@ -355,7 +359,10 @@ export class RewardRedeemService {
           numDesktopId = Number(finalDesktopId);
           isValidDesktopId = true;
         }
-      } catch {}
+      } catch (e) {
+        // 会话失效上抛，避免被吞后误报「必须绑定有效云电脑桌面 ID」
+        if (isSessionExpiredError(e)) throw e;
+      }
     }
 
     if (isHardwareBound) {
