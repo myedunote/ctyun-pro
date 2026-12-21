@@ -145,16 +145,51 @@ export class TaskScheduler {
                 || /token|expire|登录过期|未登录|auth|401|403|凭证/i.test(errMsg);
 
               if (isAuthError) {
-                // 凭据过期/失效：今日直接标记跳过，禁止高频无效重试，避免轰炸与封号
-                tConf.lastRunDate = today;
-                delete tConf.retryCount;
-                delete tConf.retryDate;
-                delete tConf.nextRetryTime;
-                acc.taskConfig = tConf;
-                this.profileManager.saveToDisk();
-                this.logger.addLog('warn', `登录凭证已失效，停止今日重试，请重新登录: ${errMsg}`, { account: name });
-                // 状态置 login_needed + 去重推送告警（与云电脑列表拉取失败共用同一入口）
-                this.profileManager.markSessionExpired(name, errMsg);
+                // 参考同类项目做法：登录态失效时先尝试自动重新登录，成功后立即补跑一次当日任务
+                // （AI 对话等任务此前因 40010 中断，重登后凭证已热更新，可直接复用同一个 client）
+                const relogged = this.profileManager.canAutoRelogin(name)
+                  ? await this.profileManager.autoRelogin(name)
+                  : false;
+                if (relogged) {
+                  this.logger.addLog('info', '自动重新登录成功，正在补跑今日任务一次', { account: name });
+                  try {
+                    const retryRes = await TaskRunner.executeDailyTasks(client, tConf);
+                    if (!retryRes.success) throw new Error(retryRes.message);
+                    tConf.lastRunDate = today;
+                    delete tConf.retryCount;
+                    delete tConf.retryDate;
+                    delete tConf.nextRetryTime;
+                    acc.taskConfig = tConf;
+                    this.profileManager.saveToDisk();
+                    this.logger.addLog('success', `补跑每日任务完成: ${retryRes.message}`, { account: name });
+                    this.profileManager.getPointsAndTasks(name)
+                      .then(() => this.profileManager.notifyStatusChange())
+                      .catch(() => {});
+                    this.profileManager.notifyStatusChange();
+                  } catch (retryErr) {
+                    const retryMsg = errorText(retryErr);
+                    tConf.lastRunDate = today;
+                    delete tConf.retryCount;
+                    delete tConf.retryDate;
+                    delete tConf.nextRetryTime;
+                    acc.taskConfig = tConf;
+                    this.profileManager.saveToDisk();
+                    this.logger.addLog('warn', `自动重新登录后补跑今日任务仍未成功 (今日不再重试): ${retryMsg}`, {
+                      account: name,
+                    });
+                  }
+                } else {
+                  // 凭据过期/失效：今日直接标记跳过，禁止高频无效重试，避免轰炸与封号
+                  tConf.lastRunDate = today;
+                  delete tConf.retryCount;
+                  delete tConf.retryDate;
+                  delete tConf.nextRetryTime;
+                  acc.taskConfig = tConf;
+                  this.profileManager.saveToDisk();
+                  this.logger.addLog('warn', `登录凭证已失效，停止今日重试，请重新登录: ${errMsg}`, { account: name });
+                  // 状态置 login_needed + 去重推送告警（与云电脑列表拉取失败共用同一入口）
+                  this.profileManager.markSessionExpired(name, errMsg, { allowAutoRelogin: false });
+                }
               } else {
                 // 偶发网络异常：引入退避重试（每天最多重试 3 次，每次重试至少退避 15 分钟）
                 const currentAttempts = (tConf.retryDate === today ? (tConf.retryCount || 0) : 0) + 1;

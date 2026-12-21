@@ -694,7 +694,6 @@ export class ProfileManager {
     state.status = 'online';
     state.lastError = '';
     this.expiredNotifiedAccounts.delete(accountName);
-    this.lastAutoReloginAt.delete(accountName);
     this.saveToDisk(true);
     this.notifyStatusChange();
     this.logger.addLog('success', source === 'auto' ? '登录凭证已自动刷新，正在重启保活' : '账号已重新登录成功，正在重启保活', {
