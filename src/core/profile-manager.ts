@@ -19,8 +19,9 @@ import { WebActiveTracker } from '../services/desktop/web-active.js';
 import { DesktopPowerTracker } from '../services/desktop/power-tracker.js';
 import { AccountStore } from './account-store.js';
 import { DesktopResolver } from './desktop-resolver.js';
-import type { AccountConfig } from '../config.js';
+import { Config, type AccountConfig } from '../config.js';
 import type { ManagedAccount, ManagedDesktopState } from '../types.js';
+import { getLocalCredentialKey, encryptSecret, decryptSecret } from '../infra/crypto.js';
 
 export { type ManagedAccount } from '../types.js';
 
@@ -96,6 +97,10 @@ export class ProfileManager {
   private expiredNotifiedAccounts: Set<string> = new Set();
   private manualShutdownDesktops: Set<string> = new Set();
   private reloadDesktopsPromises: Map<string, Promise<void>> = new Map();
+  /** 自动重新登录进行中的账号去重 */
+  private reloginInFlight: Map<string, Promise<boolean>> = new Map();
+  /** 上次自动重登尝试时间 (冷却，避免 40010 循环轰炸) */
+  private lastAutoReloginAt: Map<string, number> = new Map();
 
   private webActiveTracker = new WebActiveTracker();
   private powerTracker: DesktopPowerTracker;
@@ -358,6 +363,23 @@ export class ProfileManager {
 
   public getAccountState(keyOrId: string): ManagedAccount | undefined {
     return this.store.getAccountState(keyOrId);
+  }
+
+  /**
+   * 判定账号是否属于政企版：
+   * 官方云电脑列表中存在政企桌面池（objType=1 / isPool=true）即视为政企版，否则为公众版。
+   * 优先读取运行态 desktops，其次回退到持久化快照。
+   */
+  public isGovEdition(keyOrId: string): boolean {
+    const state = this.store.getState(keyOrId);
+    const acc = this.store.getAccount(keyOrId);
+    const desktops = state?.desktops?.length ? state.desktops : acc?.desktops || [];
+    return desktops.some((d) => d.isPool === true || d.objType === 1);
+  }
+
+  /** 账号版本类型（政企版 / 公众版） */
+  public getAccountEdition(keyOrId: string): 'gov' | 'public' {
+    return this.isGovEdition(keyOrId) ? 'gov' : 'public';
   }
 
   public sanitizeLoginInfo(info?: LoginInfo): LoginInfo | undefined {
@@ -636,6 +658,187 @@ export class ProfileManager {
     this.reloadDesktopsPromises.set(accountName, task);
     return task;
   }
+  // ---- 登录凭证管理与重新登录 ----
+
+  /** 加密保存账号登录密码（仅当配置了本地密钥；明文密码不会落盘） */
+  private storePassword(accountName: string, password: string): void {
+    const acc = this.store.accounts.get(accountName);
+    if (!acc || !password) return;
+    try {
+      const key = getLocalCredentialKey(Config.dataDir);
+      acc.passwordEnc = encryptSecret(password, key);
+    } catch (e) {
+      this.logger.addLog('warn', `本地保存登录密码失败（自动重登将不可用）: ${errorText(e)}`, { account: accountName });
+    }
+  }
+
+  /** 读取已保存的登录密码用于自动重登；无密码返回空串 */
+  private getStoredPassword(accountName: string): string {
+    const acc = this.store.accounts.get(accountName);
+    if (!acc?.passwordEnc) return '';
+    try {
+      const key = getLocalCredentialKey(Config.dataDir);
+      return decryptSecret(acc.passwordEnc, key);
+    } catch {
+      return '';
+    }
+  }
+
+  /** 常见密码登录是否具备自动重登条件（需要已保存密码与稳定 deviceCode） */
+  public canAutoRelogin(accountName: string): boolean {
+    const acc = this.store.accounts.get(accountName);
+    return Boolean(acc && acc.passwordEnc);
+  }
+
+  /**
+   * 将新登录凭证热更新到运行态并持久化：
+   * 更新 client.loginInfo / acc.loginInfo / state.loginInfo，状态复位为 online，
+   * 清除失效去重标记，落盘并重启保活。
+   */
+  private applyFreshLogin(accountName: string, loginInfo: LoginInfo, source: 'auto' | 'manual'): void {
+    const acc = this.store.accounts.get(accountName);
+    const state = this.store.states.get(accountName);
+    const client = this.getClient(accountName);
+    if (!acc || !state) return;
+
+    client.loginInfo = loginInfo;
+    acc.loginInfo = loginInfo;
+    state.loginInfo = loginInfo;
+    if (loginInfo.mobilephone) {
+      acc.user = loginInfo.mobilephone;
+      state.user = loginInfo.mobilephone;
+    }
+    state.status = 'online';
+    state.lastError = '';
+    this.expiredNotifiedAccounts.delete(accountName);
+    this.lastAutoReloginAt.delete(accountName);
+    this.saveToDisk(true);
+    this.notifyStatusChange();
+    this.logger.addLog('success', source === 'auto' ? '登录凭证已自动刷新，正在重启保活' : '账号已重新登录成功，正在重启保活', {
+      account: accountName,
+    });
+
+    // 重启保活：若账号开启自动保活，重置并同步保活 Worker
+    if (acc.autoStart !== false) {
+      this.watchdogService.stopWatchdogsForAccount(accountName);
+      this.keepaliveService.stopWorkers(accountName);
+      void this.reloadDesktops(accountName)
+        .then(() => this.getPointsAndTasks(accountName))
+        .then(() => this.notifyStatusChange())
+        .catch(() => {});
+    }
+  }
+
+  /**
+   * 密码方式登录（自动与手动共用）：获取挑战并提交密码，遇图形验证码/设备未绑定降级为手动。
+   * @returns 成功返回 LoginInfo；失败抛出带 needCaptcha/needSms 标记的错误
+   */
+  private async passwordLogin(accountName: string, user: string, password: string, captchaCode?: string): Promise<LoginInfo> {
+    const client = this.getClient(accountName);
+    const challenge = await client.getChallengeData();
+    const loginInfo = await client.login(user, password, challenge, captchaCode);
+    if (!loginInfo.bondedDevice) {
+      const err = new Error('登录成功但设备未绑定，需要短信验证码') as Error & { needSms?: boolean };
+      err.needSms = true;
+      throw err;
+    }
+    return loginInfo;
+  }
+
+  /**
+   * 自动重新登录（40010 失效后优先走此路径）
+   *
+   * - 仅在已保存加密密码时可用；
+   * - 遇图形验证码(51040/51030/51031)或设备未绑定短信 → 降级为手动重新登录并标记 login_needed；
+   * - 成功 → 更新凭证并重启保活；
+   * - 5 分钟内不重复自动尝试，避免失效循环轰炸。
+   */
+  public async autoRelogin(accountName: string): Promise<boolean> {
+    const inFlight = this.reloginInFlight.get(accountName);
+    if (inFlight) return inFlight;
+
+    const lastAt = this.lastAutoReloginAt.get(accountName) || 0;
+    if (Date.now() - lastAt < 5 * 60 * 1000) return false;
+
+    const task = (async () => {
+      const acc = this.store.accounts.get(accountName);
+      if (!acc) return false;
+      const password = this.getStoredPassword(accountName);
+      if (!password) {
+        this.markSessionExpired(accountName, '未保存登录密码，无法自动重新登录，请手动重新登录', { allowAutoRelogin: false });
+        return false;
+      }
+      this.lastAutoReloginAt.set(accountName, Date.now());
+      try {
+        this.logger.addLog('info', '检测到登录态失效，正在尝试自动重新登录...', { account: accountName });
+        const loginInfo = await this.passwordLogin(accountName, acc.user, password);
+        this.applyFreshLogin(accountName, loginInfo, 'auto');
+        return true;
+      } catch (e: any) {
+        const needCaptcha = Boolean(e?.needCaptcha);
+        const needSms = Boolean(e?.needSms);
+        const msg = errorText(e);
+        if (needCaptcha || needSms) {
+          this.logger.addLog('warn', `自动重新登录被阻挡 (${needCaptcha ? '需要图形验证码' : '设备未绑定需短信'}): ${msg}`, {
+            account: accountName,
+          });
+          this.markSessionExpired(accountName, `${msg}，请手动重新登录完成验证`, { allowAutoRelogin: false });
+        } else {
+          this.logger.addLog('warn', `自动重新登录失败: ${msg}`, { account: accountName });
+          this.markSessionExpired(accountName, msg, { allowAutoRelogin: false });
+        }
+        return false;
+      }
+    })();
+
+    this.reloginInFlight.set(accountName, task);
+    try {
+      return await task;
+    } finally {
+      this.reloginInFlight.delete(accountName);
+    }
+  }
+
+  /**
+   * 手动重新登录（控制台「重新登录」按钮 / 接口调用）
+   *
+   * 可传入新密码或复用已保存的加密密码；若官方要求图形验证码，可携带 captchaCode 重试。
+   */
+  public async reloginAccount(
+    accountName: string,
+    options: { password?: string; captchaCode?: string } = {},
+  ): Promise<{ ok: boolean; needCaptcha?: boolean; message: string }> {
+    const acc = this.store.accounts.get(accountName);
+    if (!acc) return { ok: false, message: '账号不存在' };
+
+    const password = options.password || this.getStoredPassword(accountName);
+    if (!password) {
+      return { ok: false, message: '未提供登录密码，且本地未保存历史密码，请先输入密码' };
+    }
+
+    try {
+      this.logger.addLog('info', '正在手动重新登录...', { account: accountName });
+      const loginInfo = await this.passwordLogin(accountName, acc.user, password, options.captchaCode);
+      // 登录成功：若提供了新密码则更新本地密文
+      if (options.password) this.storePassword(accountName, options.password);
+      this.applyFreshLogin(accountName, loginInfo, 'manual');
+      return { ok: true, message: '重新登录成功，登录凭证已更新' };
+    } catch (e: any) {
+      const needCaptcha = Boolean(e?.needCaptcha);
+      const needSms = Boolean(e?.needSms);
+      const msg = errorText(e);
+      if (needCaptcha) {
+        this.logger.addLog('warn', `重新登录需要图形验证码: ${msg}`, { account: accountName });
+        return { ok: false, needCaptcha: true, message: msg };
+      }
+      if (needSms) {
+        this.logger.addLog('warn', `重新登录需要短信绑定验证: ${msg}`, { account: accountName });
+        return { ok: false, needCaptcha: false, message: msg };
+      }
+      this.logger.addLog('warn', `重新登录失败: ${msg}`, { account: accountName });
+      return { ok: false, needCaptcha: false, message: msg };
+    }
+  }
 
   /**
    * 标记账号登录态失效（官方接口返回 code=40010）
@@ -645,9 +848,10 @@ export class ProfileManager {
    * 一类文案型鉴权失败），重新登录成功、列表拉取恢复或删除账号后自动解除去重标记。
    * 注意：本方法只改状态与告警，不主动停止保活 Worker（clink 长连与签名接口无关）。
    */
-  public markSessionExpired(accountName: string, reason?: string): void {
+  public markSessionExpired(accountName: string, reason?: string, options: { allowAutoRelogin?: boolean } = {}): void {
     const state = this.store.states.get(accountName);
     const detail = reason || '当前登录信息已过期，请重新登录（官方 code 40010）';
+    const allowAuto = options.allowAutoRelogin !== false;
 
     if (state) {
       const changed = state.status !== 'login_needed';
@@ -657,6 +861,12 @@ export class ProfileManager {
         this.logger.addLog('warn', '账号登录态已失效，已跳过今日自动任务，请在控制台重新登录', { account: accountName });
         this.notifyStatusChange();
       }
+    }
+
+    // 优先尝试自动重新登录：仅在已保存加密密码、且未在自动重登流程中时触发一次
+    if (allowAuto && !this.reloginInFlight.has(accountName) && this.canAutoRelogin(accountName)) {
+      void this.autoRelogin(accountName).catch(() => {});
+      return;
     }
 
     if (this.webhookUrl && !this.expiredNotifiedAccounts.has(accountName)) {
@@ -747,13 +957,22 @@ export class ProfileManager {
   }
 
   public async addOrUpdateAccount(config: AccountConfig): Promise<void> {
+    const plainPassword = config.password;
     const { name } = this.store.upsert(config);
+    // 登录成功后加密保存密码，供 40010 失效时自动重新登录使用（明文不落盘）
+    if (plainPassword) this.storePassword(name, plainPassword);
     this.saveToDisk();
     this.notifyStatusChange();
 
     if (config.loginInfo) {
       // 重新登录成功：清除失效去重标记，保证下次失效仍能告警
       this.expiredNotifiedAccounts.delete(name);
+      // 新凭证已生效：复位为 online 并清除 lastError
+      const state = this.store.states.get(name);
+      if (state) {
+        state.status = 'online';
+        state.lastError = '';
+      }
       void (async () => {
         try {
           await this.getPointsAndTasks(name);

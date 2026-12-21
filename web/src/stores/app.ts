@@ -688,6 +688,37 @@ export const useAppStore = defineStore('app', () => {
     }
   }
 
+  /**
+   * 重新登录账号（更新登录凭证）：优先复用本地已保存密码；需要图形验证码时返回 needCaptcha
+   */
+  async function reloginAccount(
+    accountName: string,
+    options: { password?: string; captchaCode?: string } = {},
+  ): Promise<{ ok: boolean; needCaptcha?: boolean; message: string }> {
+    accountActionLoading.value[accountName] = 'relogin';
+    try {
+      const res = await fetch(`/api/profiles/${encodeURIComponent(accountName)}/relogin`, {
+        method: 'POST',
+        headers: getHeaders(),
+        body: JSON.stringify(options),
+      });
+      const data = await res.json();
+      if (data.success) {
+        toast.success(data.msg || `账号 [${accountName}] 重新登录成功`);
+        await fetchStatus();
+        return { ok: true, message: data.msg || '重新登录成功' };
+      }
+      const needCaptcha = Boolean(data.needCaptcha);
+      toast.error(data.msg || '重新登录失败');
+      return { ok: false, needCaptcha, message: data.msg || '重新登录失败' };
+    } catch (err: any) {
+      toast.error(err.message || '网络请求错误');
+      return { ok: false, message: err.message || '网络请求错误' };
+    } finally {
+      delete accountActionLoading.value[accountName];
+    }
+  }
+
   async function triggerAll(action: 'start' | 'stop') {
     if (batchActionLoading.value) return;
     batchActionLoading.value = true;
@@ -1015,6 +1046,7 @@ export const useAppStore = defineStore('app', () => {
     submitLogin,
     refreshSmsCaptcha,
     sendSms,
+    reloginAccount,
     submitBindDevice,
     accountAction,
     accountActionLoading,

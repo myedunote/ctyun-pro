@@ -20,8 +20,10 @@ export class TaskRunner {
   public static async executeDailyTasks(
     client: CtYunClient,
     taskConfig?: TaskConfig,
+    options: { govEdition?: boolean } = {},
   ): Promise<{ success: boolean; message: string }> {
     const results: string[] = [];
+    const isGovEdition = options.govEdition === true;
 
     // 预查询失败不阻断执行：降级为「状态未知」照常尝试 AI 对话
     let taskSummary: PointsSummary | null = null;
@@ -41,32 +43,36 @@ export class TaskRunner {
     if (isChatCompleted) {
       results.push('今日已完成 AI 对话 (+100积分)，无需重复执行');
     } else if (!taskConfig || taskConfig.aiChat !== false) {
-      chatFailed = true;
-      for (let attempt = 1; attempt <= 3; attempt++) {
-        try {
-          const chatRes = await AiChatTask.execute(client);
-          if (chatRes.success) {
-            results.push(chatRes.message);
-            chatFailed = false;
-            break;
-          }
-          if (attempt === 3) {
-            results.push(chatRes.message);
-          } else {
-            await new Promise((r) => setTimeout(r, 2000));
-          }
-        } catch (e) {
-          // 登录态失效：重试无意义，立即上抛
-          if (isSessionExpiredError(e)) throw e;
-          const msg = errorText(e);
-          if (attempt === 3) {
-            results.push(`AI 对话异常: ${msg}`);
-          } else {
-            await new Promise((r) => setTimeout(r, 2000));
+      // 公众版不自动执行每日 AI 对话任务；仅政企版正常执行（手动触发不受此限制）
+      if (!isGovEdition) {
+        results.push('AI 对话: 公众版不自动执行每日 AI 对话任务');
+      } else {
+        chatFailed = true;
+        for (let attempt = 1; attempt <= 3; attempt++) {
+          try {
+            const chatRes = await AiChatTask.execute(client);
+            if (chatRes.success) {
+              results.push(chatRes.message);
+              chatFailed = false;
+              break;
+            }
+            if (attempt === 3) {
+              results.push(chatRes.message);
+            } else {
+              await new Promise((r) => setTimeout(r, 2000));
+            }
+          } catch (e) {
+            // 登录态失效：重试无意义，立即上抛
+            if (isSessionExpiredError(e)) throw e;
+            const msg = errorText(e);
+            if (attempt === 3) {
+              results.push(`AI 对话异常: ${msg}`);
+            } else {
+              await new Promise((r) => setTimeout(r, 2000));
+            }
           }
         }
       }
-
     } else {
       results.push('AI 对话: 已按配置跳过');
     }

@@ -53,6 +53,8 @@ export interface AccountConfig {
   user: string; // 手机号或账号名
   password?: string;
   rawPassword?: string;
+  /** 本地 AES-256-GCM 加密保存的登录密码（仅用于 40010 失效后自动重新登录） */
+  passwordEnc?: string;
   deviceCode?: string;
   autoStart?: boolean;
   taskConfig?: TaskConfig; // 做任务策略设置

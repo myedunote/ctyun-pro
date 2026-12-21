@@ -270,6 +270,7 @@ export const profileRoutes: FastifyPluginAsync<{
         await manager.addOrUpdateAccount({
           name,
           user,
+          password: body.password || undefined,
           deviceCode: client.getDeviceCode(),
           loginInfo,
           autoStart: true,
@@ -422,6 +423,31 @@ export const profileRoutes: FastifyPluginAsync<{
       if (!acc) return sendError(reply, 'Profile 未找到', 404);
       await manager.startAccount(acc.name);
       return sendSuccess(reply, null, `账号 [${acc.name}] 保活已启动`);
+    },
+  );
+
+  // 16. 重新登录（更新登录凭证）：可复用已保存密码或传入新密码，支持图形验证码
+  fastify.post(
+    '/api/profiles/:id/relogin',
+    async (
+      request: FastifyRequest<{
+        Params: { id: string };
+        Body: { password?: string; captchaCode?: string };
+      }>,
+      reply: FastifyReply,
+    ) => {
+      const { id } = request.params;
+      const body = request.body || {};
+      const acc = manager.getAccount(id);
+      if (!acc) return sendError(reply, 'Profile 未找到', 404);
+      const res = await manager.reloginAccount(acc.name, {
+        password: body.password || undefined,
+        captchaCode: body.captchaCode || undefined,
+      });
+      if (!res.ok) {
+        return sendError(reply, res.message, 400, { needCaptcha: Boolean(res.needCaptcha) });
+      }
+      return sendSuccess(reply, manager.getAccountState(acc.name), res.message);
     },
   );
 

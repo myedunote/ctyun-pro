@@ -15,6 +15,7 @@ export class AccountSanitizer {
     delete clone.clientCert;
     delete clone.password;
     delete clone.rawPassword;
+    delete clone.passwordEnc;
     return clone as unknown as LoginInfo;
   }
 
@@ -33,6 +34,7 @@ export class AccountSanitizer {
     }
     if ('password' in clone) delete clone.password;
     if ('rawPassword' in clone) delete clone.rawPassword;
+    if ('passwordEnc' in clone) delete clone.passwordEnc;
     if (clone.loginInfo && typeof clone.loginInfo === 'object') {
       const li = clone.loginInfo as Record<string, unknown>;
       delete li.secretKey;

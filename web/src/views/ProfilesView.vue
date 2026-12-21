@@ -57,6 +57,22 @@ async function submitAccountRename(newName: string) {
   await store.renameAccount(renameOldName.value, newName);
 }
 
+// 重新登录：优先复用已保存密码；需要图形验证码时打开账号弹窗走完整登录流程
+const reloginLoading = ref<string | null>(null);
+async function relogin(account: any) {
+  if (reloginLoading.value) return;
+  reloginLoading.value = account.name;
+  try {
+    const res = await store.reloginAccount(account.name);
+    if (!res.ok && res.needCaptcha) {
+      toast.info('官方要求图形验证码，请在弹窗中完成登录');
+      store.openAddModal(account.name, account.user);
+    }
+  } finally {
+    reloginLoading.value = null;
+  }
+}
+
 // 云电脑重命名
 const showDesktopRenameModal = ref(false);
 const renameDesktopCode = ref('');
@@ -328,6 +344,19 @@ onUnmounted(() => {
               策略设置
             </Button>
 
+            <!-- 重新登录：更新登录凭证（优先复用本地已保存密码，失败/需验证码时回退到弹窗登录） -->
+            <Button
+              variant="outline"
+              size="sm"
+              class="h-8 px-2.5 text-xs gap-1 cursor-pointer border-border/60"
+              :disabled="Boolean(store.accountActionLoading[account.name]) || reloginLoading === account.name"
+              @click="relogin(account)"
+              title="重新登录并更新登录凭证"
+            >
+              <Loader2 v-if="reloginLoading === account.name" class="size-3.5 animate-spin" />
+              <RotateCw v-else class="size-3.5" />
+              重新登录
+            </Button>
             <!-- 认证异常状态 -->
             <Button
               v-if="account.status === 'login_needed' || account.status === 'need_sms'"

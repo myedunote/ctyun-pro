@@ -109,6 +109,10 @@ export class AccountStore {
     const redeemConfig = config.redeemConfig || { ...DEFAULT_REDEEM_CONFIG };
 
     const fullAcc: AccountConfig = { ...config, id, name, user, deviceCode, taskConfig, redeemConfig };
+    // 保留旧的加密密码，除非本次显式提供了新密文（重新登录后更新）
+    if (!fullAcc.passwordEnc && existingAcc?.passwordEnc) {
+      fullAcc.passwordEnc = existingAcc.passwordEnc;
+    }
     delete fullAcc.password;
     delete fullAcc.rawPassword;
     this.accounts.set(name, fullAcc);

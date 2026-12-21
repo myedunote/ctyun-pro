@@ -173,6 +173,7 @@ export class AccountRepository {
         const sanitized = { ...acc };
         delete sanitized.password;
         delete sanitized.rawPassword;
+        delete sanitized.passwordEnc;
         if (sanitized.taskConfig) {
           sanitized.taskConfig = { ...sanitized.taskConfig };
           delete (sanitized.taskConfig as unknown as Record<string, unknown>).scheduleTime;
