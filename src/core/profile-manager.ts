@@ -365,23 +365,6 @@ export class ProfileManager {
     return this.store.getAccountState(keyOrId);
   }
 
-  /**
-   * 判定账号是否属于政企版：
-   * 官方云电脑列表中存在政企桌面池（objType=1 / isPool=true）即视为政企版，否则为公众版。
-   * 优先读取运行态 desktops，其次回退到持久化快照。
-   */
-  public isGovEdition(keyOrId: string): boolean {
-    const state = this.store.getState(keyOrId);
-    const acc = this.store.getAccount(keyOrId);
-    const desktops = state?.desktops?.length ? state.desktops : acc?.desktops || [];
-    return desktops.some((d) => d.isPool === true || d.objType === 1);
-  }
-
-  /** 账号版本类型（政企版 / 公众版） */
-  public getAccountEdition(keyOrId: string): 'gov' | 'public' {
-    return this.isGovEdition(keyOrId) ? 'gov' : 'public';
-  }
-
   public sanitizeLoginInfo(info?: LoginInfo): LoginInfo | undefined {
     return this.store.sanitizeLoginInfo(info);
   }

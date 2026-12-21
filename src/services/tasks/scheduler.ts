@@ -119,9 +119,7 @@ export class TaskScheduler {
           setTimeout(async () => {
             try {
               this.logger.addLog('info', `命中每日任务定时 (${targetTime}，抖动 ${(jitterMs/1000).toFixed(1)}s)，开始执行`, { account: name });
-              const res = await TaskRunner.executeDailyTasks(client, tConf, {
-                govEdition: this.profileManager.isGovEdition(name),
-              });
+              const res = await TaskRunner.executeDailyTasks(client, tConf);
               // 执行器内部失败 (如 AI 对话 3 次未成功) 需抛出以复用退避重试，禁止静默标记完成
               if (!res.success) throw new Error(res.message);
               tConf.lastRunDate = today;
