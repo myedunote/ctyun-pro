@@ -211,6 +211,10 @@ export class AccountStore {
     if (res.updatedSystem.webhookUrl !== undefined) {
       this.webhookUrl = res.updatedSystem.webhookUrl;
     }
+    // 同步重建/刷新内存运行态 (states/clients)，使导入的配置无需重启即可立即生效
+    for (const acc of this.accounts.values()) {
+      this.upsert(acc);
+    }
     return { importedAccounts: res.importedAccounts, webhookUrl: this.webhookUrl };
   }
 

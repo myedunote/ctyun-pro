@@ -77,6 +77,7 @@ const pointsCache = new Map<string, PointsData>();
 const detailCache = new Map<string, DetailCache>();
 
 const pointsData = ref<PointsData | null>(null);
+const sessionExpired = ref(false);
 const detailList = ref<PointDetailItem[]>([]);
 const detailLoading = ref(false);
 const detailNoMore = ref(false);
@@ -94,10 +95,17 @@ async function loadPoints(force = false) {
   }
   try {
     const data = await store.fetchPointsAndTasks(props.accountName);
+    sessionExpired.value = false;
     pointsData.value = data;
     pointsCache.set(props.accountName, data);
-  } catch {
-    if (!cached) pointsData.value = null;
+  } catch (err: any) {
+    if (err?.loginNeeded || err?.errorCode === 40010) {
+      sessionExpired.value = true;
+      pointsData.value = null;
+      pointsCache.delete(props.accountName);
+    } else if (!cached) {
+      pointsData.value = null;
+    }
   } finally {
     loading.value = false;
   }
@@ -145,7 +153,12 @@ async function loadDetail(reset = false) {
   detailLoading.value = true;
   try {
     await fetchDetailPage(detailPage.value, reset);
-  } catch {
+  } catch (err: any) {
+    if (err?.loginNeeded || err?.errorCode === 40010) {
+      sessionExpired.value = true;
+      detailList.value = [];
+      detailCache.delete(props.accountName);
+    }
     if (!detailList.value.length) detailNoMore.value = true;
   } finally {
     detailLoading.value = false;
@@ -157,6 +170,7 @@ watch(
   (val) => {
     if (val) {
       activeTab.value = 'tasks';
+      sessionExpired.value = false;
       // 打开弹窗即并行预取积分与明细，切换 Tab 零等待
       loadPoints();
       loadDetail(true);
@@ -208,9 +222,20 @@ async function runAiChatTaskInModal() {
   try {
     await store.manualAiChatTask(props.accountName);
     await loadPoints();
+  } catch (err: any) {
+    if (err?.loginNeeded || err?.errorCode === 40010) {
+      sessionExpired.value = true;
+      pointsData.value = null;
+    }
   } finally {
     chatRunning.value = false;
   }
+}
+
+function goRelogin() {
+  const acc = store.accounts.find((a) => a.name === props.accountName || a.user === props.accountName);
+  emit('update:open', false);
+  store.openAddModal(acc?.name || props.accountName, acc?.user || props.accountName);
 }
 
 function formatProgress(task: TaskItem): string {
@@ -476,6 +501,15 @@ function detailTypeLabel(msgType: number): string {
           </Button>
         </div>
       </div>
+    </div>
+
+    <div v-else-if="sessionExpired" class="py-8 text-center space-y-3">
+      <div class="text-xs text-amber-600 dark:text-amber-400 font-medium">
+        当前账号登录态已失效（code 40010），需要重新登录
+      </div>
+      <Button size="sm" class="h-8 px-4 text-xs bg-amber-500 hover:bg-amber-600 text-white cursor-pointer" @click="goRelogin">
+        去重新登录
+      </Button>
     </div>
 
     <div v-else class="py-8 text-center text-xs text-muted-foreground">

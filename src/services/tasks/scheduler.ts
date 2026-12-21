@@ -107,8 +107,13 @@ export class TaskScheduler {
         // 退避冷却以持久化的 taskConfig 为唯一状态源，重启后依旧有效
         const isInCooldown = tConf.retryDate === today && Date.now() < (tConf.nextRetryTime || 0);
 
+        // 账号已处 login_needed 且无保存密码时跳过：避免白发必败 40010 请求
+        const isUnrecoverableExpired =
+          this.profileManager.getAccountState(name)?.status === 'login_needed' &&
+          !this.profileManager.canAutoRelogin(name);
+
         // 准点命中判定：到达或超过设定时间且今日未执行且非退避冷却中时触发 (防止服务重启错过固定当分钟)
-        if (!isInCooldown && tConf.lastRunDate !== today && currentHHmm >= targetTime) {
+        if (!isUnrecoverableExpired && !isInCooldown && tConf.lastRunDate !== today && currentHHmm >= targetTime) {
           // 先行锁定今日执行标记，防止抖动异步等待期间重复触发
           tConf.lastRunDate = today;
           acc.taskConfig = tConf;
@@ -140,9 +145,10 @@ export class TaskScheduler {
               const errMsg = errorText(e);
               // 官方 40010「当前登录信息已过期，请重新登录」必须归入鉴权失败分支，
               // 否则会被当成网络抖动走 3 次退避重试，白白空转一整个上午（2026-11-15 上海账号即此情形）。
+              // 收紧文案匹配，避免 AI 对话 SSO/模型网关的临时 403/auth 错误被误判为云电脑会话失效。
               const isAuthError = isSessionExpiredError(e)
                 || looksLikeSessionExpired(errMsg)
-                || /token|expire|登录过期|未登录|auth|401|403|凭证/i.test(errMsg);
+                || /\b401\b|未登录|凭证已?失效|会话已?过期/i.test(errMsg);
 
               if (isAuthError) {
                 // 参考同类项目做法：登录态失效时先尝试自动重新登录，成功后立即补跑一次当日任务
@@ -177,6 +183,9 @@ export class TaskScheduler {
                     this.logger.addLog('warn', `自动重新登录后补跑今日任务仍未成功 (今日不再重试): ${retryMsg}`, {
                       account: name,
                     });
+                    if (isSessionExpiredError(retryErr) || looksLikeSessionExpired(retryMsg)) {
+                      this.profileManager.markSessionExpired(name, retryMsg, { allowAutoRelogin: false });
+                    }
                   }
                 } else {
                   // 凭据过期/失效：今日直接标记跳过，禁止高频无效重试，避免轰炸与封号
@@ -547,8 +556,14 @@ export class TaskScheduler {
             const total = (sum.generalPoints || 0) + (sum.phonePoints || 0);
             totalGeneral += total;
             pointInfo = `总积分: ${total}`;
-          } catch {
-            pointInfo = '积分查询暂缓';
+          } catch (digestErr) {
+            const dMsg = errorText(digestErr);
+            if (isSessionExpiredError(digestErr) || looksLikeSessionExpired(dMsg)) {
+              this.profileManager.markSessionExpired(name, dMsg);
+              pointInfo = '登录态已失效';
+            } else {
+              pointInfo = '积分查询暂缓';
+            }
           }
 
           const taskMark = acc.taskConfig?.lastRunDate === today ? '已完成' : '待执行';

@@ -1,8 +1,12 @@
 node_modules
 dist
+web/dist
 src/embedded-web.ts
 data/devices
 data/accounts.json
+data/credential.key
+data/sessions.json
+backups/
 .DS_Store
 *.log
 *.bak*

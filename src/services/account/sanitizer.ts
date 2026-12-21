@@ -43,6 +43,7 @@ export class AccountSanitizer {
       delete li.clientCert;
       if ('password' in li) delete li.password;
       if ('rawPassword' in li) delete li.rawPassword;
+      if ('passwordEnc' in li) delete li.passwordEnc;
     }
     return clone as unknown as ManagedAccount;
   }

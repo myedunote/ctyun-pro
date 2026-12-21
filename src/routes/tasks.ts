@@ -14,6 +14,8 @@ interface RedeemTaskState {
   message: string;
   startedAt: number;
   finishedAt?: number;
+  errorCode?: number;
+  loginNeeded?: boolean;
 }
 
 // 兑换为长耗时流程(升配类需等订单生效并重启云电脑)，改为后台执行 + taskId 轮询
@@ -179,8 +181,14 @@ export const taskRoutes: FastifyPluginAsync<{ manager: ProfileManager }> = async
           task.status = 'success';
           task.message = msg || '兑换完成';
         } catch (err) {
+          const msg = errorText(err);
           task.status = 'error';
-          task.message = errorText(err);
+          task.message = msg;
+          if (isSessionExpiredError(err) || looksLikeSessionExpired(msg)) {
+            manager.markSessionExpired(acc.name, msg);
+            task.errorCode = SESSION_EXPIRED_CODE;
+            task.loginNeeded = true;
+          }
         } finally {
           task.finishedAt = Date.now();
         }
@@ -202,6 +210,8 @@ export const taskRoutes: FastifyPluginAsync<{ manager: ProfileManager }> = async
         message: t.message,
         startedAt: t.startedAt,
         finishedAt: t.finishedAt ?? null,
+        ...(t.errorCode !== undefined ? { errorCode: t.errorCode } : {}),
+        ...(t.loginNeeded ? { loginNeeded: true } : {}),
       });
     },
   );
@@ -220,6 +230,12 @@ export const taskRoutes: FastifyPluginAsync<{ manager: ProfileManager }> = async
         return sendSuccess(reply, data);
       } catch (err) {
         const msg = errorText(err);
+        if (isSessionExpiredError(err) || looksLikeSessionExpired(msg)) {
+          const query = request.query || {};
+          const acc = query.profileId ? manager.getAccount(query.profileId) : undefined;
+          if (acc) manager.markSessionExpired(acc.name, msg);
+          return sendError(reply, msg, 400, { errorCode: SESSION_EXPIRED_CODE, loginNeeded: true });
+        }
         return sendError(reply, msg);
       }
     },

@@ -1,5 +1,6 @@
 import type { FastifyPluginAsync, FastifyRequest, FastifyReply } from 'fastify';
 import { errorText } from '../infra/http.js';
+import { SESSION_EXPIRED_CODE, isSessionExpiredError, looksLikeSessionExpired } from '../ctyun/errors.js';
 import type { ProfileManager } from '../core/profile-manager.js';
 import type { PowerActionOptions } from '../types.js';
 import type { PowerOperation } from '../ctyun/client.js';
@@ -71,6 +72,10 @@ export const desktopRoutes: FastifyPluginAsync<{ manager: ProfileManager }> = as
         return sendSuccess(reply, null, msg);
       } catch (err) {
         const msg = errorText(err);
+        if (isSessionExpiredError(err) || looksLikeSessionExpired(msg)) {
+          manager.markSessionExpired(res.accountName, msg);
+          return sendError(reply, msg, 400, { errorCode: SESSION_EXPIRED_CODE, loginNeeded: true });
+        }
         return sendError(reply, msg);
       }
     },
@@ -95,6 +100,11 @@ export const desktopRoutes: FastifyPluginAsync<{ manager: ProfileManager }> = as
       return sendSuccess(reply, null, '修改成功');
     } catch (err) {
       const msg = errorText(err);
+      if (isSessionExpiredError(err) || looksLikeSessionExpired(msg)) {
+        const found = manager.findDesktopByCode(desktopCode);
+        if (found) manager.markSessionExpired(found.accountName, msg);
+        return sendError(reply, msg, 400, { errorCode: SESSION_EXPIRED_CODE, loginNeeded: true });
+      }
       return sendError(reply, msg);
     }
   };

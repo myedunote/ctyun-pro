@@ -689,12 +689,12 @@ export const useAppStore = defineStore('app', () => {
   }
 
   /**
-   * 重新登录账号（更新登录凭证）：优先复用本地已保存密码；需要图形验证码时返回 needCaptcha
+   * 重新登录账号（更新登录凭证）：优先复用本地已保存密码；需要图形验证码/短信/输入密码时透出标记供弹窗引导
    */
   async function reloginAccount(
     accountName: string,
     options: { password?: string; captchaCode?: string } = {},
-  ): Promise<{ ok: boolean; needCaptcha?: boolean; message: string }> {
+  ): Promise<{ ok: boolean; needCaptcha?: boolean; needSms?: boolean; needPassword?: boolean; message: string }> {
     accountActionLoading.value[accountName] = 'relogin';
     try {
       const res = await fetch(`/api/profiles/${encodeURIComponent(accountName)}/relogin`, {
@@ -709,8 +709,19 @@ export const useAppStore = defineStore('app', () => {
         return { ok: true, message: data.msg || '重新登录成功' };
       }
       const needCaptcha = Boolean(data.needCaptcha);
-      toast.error(data.msg || '重新登录失败');
-      return { ok: false, needCaptcha, message: data.msg || '重新登录失败' };
+      const needSms = Boolean(data.needSms);
+      const needPassword = Boolean(data.needPassword);
+      // 需要拉起弹窗完成交互验证时交由调用方单次引导提示，避免重复双 toast
+      if (!needCaptcha && !needSms && !needPassword) {
+        toast.error(data.msg || '重新登录失败');
+      }
+      return {
+        ok: false,
+        needCaptcha,
+        needSms,
+        needPassword,
+        message: data.msg || '重新登录失败',
+      };
     } catch (err: any) {
       toast.error(err.message || '网络请求错误');
       return { ok: false, message: err.message || '网络请求错误' };
@@ -898,9 +909,17 @@ export const useAppStore = defineStore('app', () => {
         toast.success(json.msg || 'AI 对话任务完成');
       } else {
         toast.error(json.msg || 'AI 对话失败');
+        if (json.loginNeeded || json.errorCode === 40010) {
+          fetchStatus();
+          const err = new Error(json.msg || '登录态已失效') as Error & { loginNeeded?: boolean; errorCode?: number };
+          err.loginNeeded = true;
+          err.errorCode = json.errorCode || 40010;
+          throw err;
+        }
       }
       fetchStatus();
     } catch (e: any) {
+      if (e?.loginNeeded || e?.errorCode === 40010) throw e;
       toast.error(e.message || '请求异常');
     }
   }
@@ -977,6 +996,9 @@ export const useAppStore = defineStore('app', () => {
               resolve();
             } else if (t.status === 'error') {
               toast.error(t.message || '兑换失败', { id: toastId });
+              if (t.loginNeeded || t.errorCode === 40010) {
+                fetchStatus();
+              }
               resolve();
             }
           } catch {
@@ -1079,7 +1101,15 @@ export const useAppStore = defineStore('app', () => {
         headers: getHeaders(),
       });
       const json = await res.json();
-      if (!json.success) throw new Error(json.msg || '获取积分详情失败');
+      if (!json.success) {
+        const err = new Error(json.msg || '获取积分详情失败') as Error & { loginNeeded?: boolean; errorCode?: number };
+        if (json.loginNeeded || json.errorCode === 40010) {
+          err.loginNeeded = true;
+          err.errorCode = json.errorCode || 40010;
+          fetchStatus();
+        }
+        throw err;
+      }
       return json.data;
     },
     fetchPointDetailList: async (
@@ -1095,7 +1125,15 @@ export const useAppStore = defineStore('app', () => {
         { headers: getHeaders() },
       );
       const json = await res.json();
-      if (!json.success) throw new Error(json.msg || '获取积分明细失败');
+      if (!json.success) {
+        const err = new Error(json.msg || '获取积分明细失败') as Error & { loginNeeded?: boolean; errorCode?: number };
+        if (json.loginNeeded || json.errorCode === 40010) {
+          err.loginNeeded = true;
+          err.errorCode = json.errorCode || 40010;
+          fetchStatus();
+        }
+        throw err;
+      }
       return json.data;
     },
     connectWebSocket,

@@ -143,9 +143,9 @@ export class AccountRepository {
         webhookUrl: system.webhookUrl,
       },
     };
-    safeWriteFileSync(Config.configFile, JSON.stringify(sysData, null, 2));
+    safeWriteFileSync(Config.configFile, JSON.stringify(sysData, null, 2), { mode: 0o600 });
 
-    // 2. accounts.json (脱敏安全落盘，彻底移除 scheduleTime 本地存储)
+    // 2. accounts.json (脱敏安全落盘，彻底移除 scheduleTime 本地存储；收紧权限为 0600)
     const list: AccountConfig[] = Array.from(accounts.values()).map((acc) => {
       const sanitized = { ...acc };
       delete sanitized.password;
@@ -156,7 +156,7 @@ export class AccountRepository {
       }
       return sanitized;
     });
-    safeWriteFileSync(Config.accountsFile, JSON.stringify(list, null, 2));
+    safeWriteFileSync(Config.accountsFile, JSON.stringify(list, null, 2), { mode: 0o600 });
   }
 
   public exportConfigSafe(
@@ -211,6 +211,7 @@ export class AccountRepository {
         };
         delete sanitized.password;
         delete sanitized.rawPassword;
+        delete sanitized.passwordEnc;
         targetAccounts.set(sanitized.name, sanitized);
         importedAccounts++;
       }

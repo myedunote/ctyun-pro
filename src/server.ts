@@ -91,7 +91,7 @@ export async function createServer(managerInstance?: ProfileManager) {
 
   // 2. 挂载业务路由插件
   await fastify.register(authRoutes, { manager, authContext });
-  await fastify.register(systemRoutes, { manager });
+  await fastify.register(systemRoutes, { manager, authContext });
   await fastify.register(profileRoutes, { manager, smsSessionCache });
   await fastify.register(taskRoutes, { manager });
   await fastify.register(desktopRoutes, { manager });

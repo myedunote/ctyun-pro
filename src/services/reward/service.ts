@@ -112,7 +112,8 @@ export async function queryOrderStatistics(
     const orderCount = Number(stats.currentUser?.[String(reward.prodId)]?.count ?? 0);
     const totalCount = Number(stats.totalUser?.[String(reward.prodId)]?.count ?? 0);
     return { orderCount, totalCount };
-  } catch {
+  } catch (e) {
+    if (isSessionExpiredError(e)) throw e;
     return { orderCount: Number(reward.orderCount ?? 0), totalCount: Number(reward.totalCount ?? 0) };
   }
 }

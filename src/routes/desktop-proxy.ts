@@ -9,6 +9,16 @@ import { CtYunClient } from '../ctyun/client.js';
 
 const PROXY_UA = 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/126.0.0.0 Safari/537.36';
 
+/** 转义 HTML 特殊字符，防止桌面编码、账号名或异常文案触发反射型 XSS */
+function escapeHtml(input: string): string {
+  return String(input)
+    .replace(/&/g, '&amp;')
+    .replace(/</g, '&lt;')
+    .replace(/>/g, '&gt;')
+    .replace(/"/g, '&quot;')
+    .replace(/'/g, '&#39;');
+}
+
 // 官方入口与静态资源全量实时透传代理（不设本地/内存缓存，保障官方前端升级后版本强一致）
 
 /** 透传官方静态资源，统一注入 PC 端 UA 与 Referer */
@@ -81,7 +91,7 @@ export function registerDesktopProxyRoutes(
       // 1. 通过 desktopCode 查找对应的账号与桌面
       const target = manager.findDesktopByCode(desktopCode);
       if (!target) {
-        reply.code(404).type('text/html; charset=utf-8').send(`<h3 style="font-family:sans-serif;padding:20px;">未检测到可用云电脑 (设备编码: ${desktopCode})</h3>`);
+        reply.code(404).type('text/html; charset=utf-8').send(`<h3 style="font-family:sans-serif;padding:20px;">未检测到可用云电脑 (设备编码: ${escapeHtml(desktopCode)})</h3>`);
         return;
       }
 
@@ -93,7 +103,7 @@ export function registerDesktopProxyRoutes(
       }
 
       if (!client.loginInfo) {
-        reply.code(401).type('text/html; charset=utf-8').send(`<h3 style="font-family:sans-serif;padding:20px;">账号【${accountName}】未登录或凭据已失效，请在控制台重新登录</h3>`);
+        reply.code(401).type('text/html; charset=utf-8').send(`<h3 style="font-family:sans-serif;padding:20px;">账号【${escapeHtml(accountName)}】未登录或凭据已失效，请在控制台重新登录</h3>`);
         return;
       }
 
@@ -444,7 +454,7 @@ export function registerDesktopProxyRoutes(
         .send(html);
     } catch (err) {
       const msg = errorText(err);
-      reply.code(500).type('text/html; charset=utf-8').send(`<h3 style="font-family:sans-serif;padding:20px;">连接云电脑服务异常: ${msg}</h3>`);
+      reply.code(500).type('text/html; charset=utf-8').send(`<h3 style="font-family:sans-serif;padding:20px;">连接云电脑服务异常: ${escapeHtml(msg)}</h3>`);
     }
   };
 

@@ -3,6 +3,7 @@ import type { ProfileManager } from '../../core/profile-manager.js';
 import { errorText } from '../../infra/http.js';
 import { Logger } from '../../infra/logger.js';
 import { normalizeDesktopState, normalizeUseStatusText } from '../../ctyun/client.js';
+import { isSessionExpiredError, looksLikeSessionExpired } from '../../ctyun/errors.js';
 
 export interface WatchdogOptions {
   profileManager: ProfileManager;
@@ -248,13 +249,29 @@ export class WatchdogService {
         await this.profileManager.operateDesktop(accountName, desktopCode, 'awake');
         this.logger.addLog('info', '已下发自愈唤醒指令', { account: accountName, desktop: dName });
       } catch (startErr) {
-        this.logger.addLog('warn', `自愈唤醒失败: ${errorText(startErr)}`, { account: accountName, desktop: dName });
+        const startMsg = errorText(startErr);
+        if (isSessionExpiredError(startErr) || looksLikeSessionExpired(startMsg)) {
+          this.logger.addLog('warn', `自愈唤醒遇登录态失效，停止接管: ${startMsg}`, { account: accountName, desktop: dName });
+          this.profileManager.markSessionExpired(accountName, startMsg);
+          return;
+        }
+        this.logger.addLog('warn', `自愈唤醒失败: ${startMsg}`, { account: accountName, desktop: dName });
       }
 
       // 精准接续恢复该桌面的保活长连接；Worker 不存在时回退整账号重新同步
       await this.profileManager.resumeDesktopKeepalive(accountName, desktopCode);
     } catch (err) {
-      this.logger.addLog('warn', `探针检测失败: ${errorText(err)}`, { account: accountName, desktop: dName });
+      const errMsg = errorText(err);
+      if (isSessionExpiredError(err) || looksLikeSessionExpired(errMsg)) {
+        this.logger.addLog('warn', `探针检测遇登录态失效，停止探针并转入失效处理: ${errMsg}`, {
+          account: accountName,
+          desktop: dName,
+        });
+        this.stopWatchdog(accountName, canonicalKey);
+        this.profileManager.markSessionExpired(accountName, errMsg);
+        return;
+      }
+      this.logger.addLog('warn', `探针检测失败: ${errMsg}`, { account: accountName, desktop: dName });
       // 网络或临时异常仍继续安排下一次
       if (this.states.has(key)) {
         this.scheduleNextProbe(accountName, canonicalKey, state);

@@ -1,6 +1,6 @@
 import { Protocol } from '../clink/protocol.js';
 import { EncryptedSession } from './encrypted-session.js';
-import { CtYunSessionExpiredError, isSessionExpiredBody } from './errors.js';
+import { CtYunSessionExpiredError, isSessionExpiredBody, isSessionExpiredError } from './errors.js';
 import { safeFetch , errorText } from '../infra/http.js';
 
 export interface ChallengeData {
@@ -709,7 +709,9 @@ export class CtYunClient {
           if (list.length > 0) return list;
         }
       }
-    } catch {}
+    } catch (e) {
+      if (isSessionExpiredError(e)) throw e;
+    }
 
     // 对齐官方 pageDesktop: getCnt=20, desktopTypes=['1','2001','2002','2003'], sortType=createTimeV1
     const json = await this.requestApi<{
@@ -767,7 +769,9 @@ export class CtYunClient {
           useStatusText: text,
         };
       }
-    } catch {}
+    } catch (e) {
+      if (isSessionExpiredError(e)) throw e;
+    }
     return null;
   }
 
@@ -811,7 +815,9 @@ export class CtYunClient {
         if (sJson.code === 0 && sJson.data?.desktopInfo?.clinkLvsOutHost) {
           return sJson.data.desktopInfo;
         }
-      } catch {}
+      } catch (e) {
+        if (isSessionExpiredError(e)) throw e;
+      }
     }
 
     // 2. 核心调度: 通过 connect 接口动态申请全新 Ticket 与双向证书
@@ -865,6 +871,7 @@ export class CtYunClient {
         }
         lastError = json.msg || `官方接口返回异常 (Code ${json.code})`;
       } catch (e) {
+        if (isSessionExpiredError(e)) throw e;
         lastError = errorText(e);
       }
     }
@@ -936,6 +943,7 @@ export class CtYunClient {
         }
         lastError = json.msg || `操作失败 (Code: ${json.code})`;
       } catch (err) {
+        if (isSessionExpiredError(err)) throw err;
         lastError = errorText(err);
       }
     }
@@ -954,6 +962,9 @@ export class CtYunClient {
       headers: this.getHeaders(),
     });
     const json = (await res.json()) as { code: number; msg?: string; data?: Record<string, unknown> };
+    if (isSessionExpiredBody(json)) {
+      throw new CtYunSessionExpiredError(json.msg, json.code);
+    }
     if (json.code === 0 && json.data) {
       return json.data;
     }
@@ -983,6 +994,9 @@ export class CtYunClient {
         totalUser?: Record<string, { count: number }>;
       };
     };
+    if (isSessionExpiredBody(json)) {
+      throw new CtYunSessionExpiredError(json.msg, json.code);
+    }
     if (json.code === 0 && json.data) {
       return {
         currentUser: json.data.currentUser || {},

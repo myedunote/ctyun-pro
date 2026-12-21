@@ -445,7 +445,11 @@ export const profileRoutes: FastifyPluginAsync<{
         captchaCode: body.captchaCode || undefined,
       });
       if (!res.ok) {
-        return sendError(reply, res.message, 400, { needCaptcha: Boolean(res.needCaptcha) });
+        return sendError(reply, res.message, 400, {
+          needCaptcha: Boolean(res.needCaptcha),
+          needSms: Boolean(res.needSms),
+          needPassword: Boolean(res.needPassword),
+        });
       }
       return sendSuccess(reply, manager.getAccountState(acc.name), res.message);
     },

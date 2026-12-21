@@ -6,8 +6,12 @@ import { errorText } from '../infra/http.js';
 import { getCstDateTimeString } from '../infra/time.js';
 import { NotifyService } from '../infra/notify.js';
 import { sendSuccess, sendError } from '../infra/reply.js';
+import type { AuthContext } from './auth.js';
 
-export const systemRoutes: FastifyPluginAsync<{ manager: ProfileManager }> = async (fastify, { manager }) => {
+export const systemRoutes: FastifyPluginAsync<{ manager: ProfileManager; authContext?: AuthContext }> = async (
+  fastify,
+  { manager, authContext },
+) => {
 
   // 0. 容器健康检查与监控探针接口 (无需鉴权，供 Docker / K8s / 探针使用)
   fastify.get('/api/health', async () => {
@@ -76,13 +80,21 @@ export const systemRoutes: FastifyPluginAsync<{ manager: ProfileManager }> = asy
       reply: FastifyReply,
     ) => {
       const body = request.body || {};
+      let passwordChanged = false;
       if (body.adminPassword !== undefined) {
-        manager.adminPassword = body.adminPassword.trim();
+        const nextPassword = body.adminPassword.trim();
+        if (nextPassword !== manager.adminPassword) {
+          manager.adminPassword = nextPassword;
+          passwordChanged = true;
+        }
       }
       if (body.webhookUrl !== undefined) {
         manager.webhookUrl = body.webhookUrl.trim();
       }
-      manager.saveToDisk();
+      manager.saveToDisk(passwordChanged);
+      if (passwordChanged) {
+        authContext?.invalidateAllSessions();
+      }
       manager.addLog('info', '系统全局配置已保存至 data/config.json', {});
       return sendSuccess(reply, null, '系统配置已保存');
     },

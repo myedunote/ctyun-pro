@@ -14,24 +14,52 @@ export function timingSafeEqualString(a?: string, b?: string): boolean {
 /** 本地加密存储登录密码用的机器级密钥文件（首次使用时生成，权限 0600） */
 const CREDENTIAL_KEY_FILE = 'credential.key';
 
+/** 进程内缓存各 dataDir 对应的密钥，避免高频同步读盘 */
+const credentialKeyCache = new Map<string, Buffer>();
+
 /**
  * 读取或生成 data 目录下的本地凭证密钥（32 字节）
  * 用于 AES-256-GCM 加密保存登录密码，仅在自动重新登录时解密使用。
+ *
+ * 安全约束：仅在文件确实不存在 (ENOENT) 时才以排他方式 (wx) 创建新密钥；
+ * 若已有密钥文件读取失败或长度损坏，必须抛出异常而非静默覆盖，防止永久损毁历史密文。
  */
 export function getLocalCredentialKey(dataDir: string): Buffer {
-  const keyPath = path.join(dataDir, CREDENTIAL_KEY_FILE);
+  const keyPath = path.resolve(dataDir, CREDENTIAL_KEY_FILE);
+  const cached = credentialKeyCache.get(keyPath);
+  if (cached) return cached;
+
   try {
-    if (fs.existsSync(keyPath)) {
-      const raw = fs.readFileSync(keyPath);
-      if (raw.length === 32) return raw;
+    const raw = fs.readFileSync(keyPath);
+    if (raw.length !== 32) {
+      throw new Error(`本地凭证密钥长度异常 (${raw.length} 字节，期望 32 字节)，拒绝覆盖以保护已保存密文`);
     }
-  } catch {}
+    credentialKeyCache.set(keyPath, raw);
+    return raw;
+  } catch (err: any) {
+    if (err?.code !== 'ENOENT') {
+      throw err;
+    }
+  }
+
   const key = crypto.randomBytes(32);
+  fs.mkdirSync(path.dirname(keyPath), { recursive: true });
   try {
-    fs.mkdirSync(dataDir, { recursive: true });
-    fs.writeFileSync(keyPath, key, { mode: 0o600 });
-  } catch {}
-  return key;
+    fs.writeFileSync(keyPath, key, { mode: 0o600, flag: 'wx' });
+    credentialKeyCache.set(keyPath, key);
+    return key;
+  } catch (err: any) {
+    // 并发初始化竞争：另一个调用方刚创建完成，回读并校验
+    if (err?.code === 'EEXIST') {
+      const raw = fs.readFileSync(keyPath);
+      if (raw.length !== 32) {
+        throw new Error(`本地凭证密钥长度异常 (${raw.length} 字节，期望 32 字节)`);
+      }
+      credentialKeyCache.set(keyPath, raw);
+      return raw;
+    }
+    throw err;
+  }
 }
 
 /** 加密保存敏感字符串：返回 base64(iv|tag|ciphertext) */

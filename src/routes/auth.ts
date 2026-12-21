@@ -12,6 +12,7 @@ import { errorText } from '../infra/http.js';
 export interface AuthContext {
   sessions: Set<string>;
   saveSessions: () => void;
+  invalidateAllSessions: () => void;
   isValidToken: (token?: string) => boolean;
   verifyAuth: (request: FastifyRequest, reply: FastifyReply) => boolean;
   parseCookieToken: (cookieHeader?: string) => string;
@@ -64,8 +65,13 @@ export function createAuthContext(manager: ProfileManager): AuthContext {
 
   const saveSessions = () => {
     try {
-      safeWriteFileSync(sessionFile, JSON.stringify(Array.from(sessions), null, 2));
+      safeWriteFileSync(sessionFile, JSON.stringify(Array.from(sessions), null, 2), { mode: 0o600 });
     } catch {}
+  };
+
+  const invalidateAllSessions = () => {
+    sessions.clear();
+    saveSessions();
   };
 
   // 清理超过 30 天的陈旧 Token，防止 sessions.json 无限膨胀
@@ -107,35 +113,23 @@ export function createAuthContext(manager: ProfileManager): AuthContext {
   const isValidToken = (token?: string): boolean => {
     if (!token) return false;
     if (token === 'no-auth' && !manager.adminPassword) return true;
-    if (sessions.has(token)) {
-      // 会话仅在启动时清理，运行期惰性校验时效，避免过期 token 长期可用
-      const [cachedTs] = token.split('.');
-      const cachedIssuedAt = parseInt(cachedTs, 10);
-      if (!Number.isFinite(cachedIssuedAt) || Date.now() - cachedIssuedAt > MAX_TOKEN_AGE_MS) {
-        sessions.delete(token);
-        saveSessions();
-        return false;
-      }
-      return true;
-    }
-    if (!manager.adminPassword) return false;
+    // 严格以服务端 sessions 白名单为准（不再做无状态 HMAC 回退复活），
+    // 确保 /api/auth/logout 吊销的 Token 不可重放复活，且修改密码清空 sessions 后旧会话立即失效。
+    if (!sessions.has(token)) return false;
 
     const parts = token.split('.');
-    if (parts.length !== 2) return false;
-    const [ts, sig] = parts;
-    // 无时效校验则旧 token 可凭 HMAC 永久通过并回填会话，与 30 天过期设计冲突
-    const issuedAt = parseInt(ts, 10);
-    if (!Number.isFinite(issuedAt) || Date.now() - issuedAt > MAX_TOKEN_AGE_MS) return false;
-    const expectedSig = crypto
-      .createHmac('sha256', manager.adminPassword)
-      .update(ts)
-      .digest('hex');
-    if (timingSafeEqualString(sig, expectedSig)) {
-      sessions.add(token);
+    if (parts.length !== 2) {
+      sessions.delete(token);
       saveSessions();
-      return true;
+      return false;
     }
-    return false;
+    const cachedIssuedAt = parseInt(parts[0], 10);
+    if (!Number.isFinite(cachedIssuedAt) || Date.now() - cachedIssuedAt > MAX_TOKEN_AGE_MS) {
+      sessions.delete(token);
+      saveSessions();
+      return false;
+    }
+    return true;
   };
 
   const parseCookieToken = (cookieHeader?: string): string => {
@@ -161,6 +155,7 @@ export function createAuthContext(manager: ProfileManager): AuthContext {
   return {
     sessions,
     saveSessions,
+    invalidateAllSessions,
     isValidToken,
     verifyAuth,
     parseCookieToken,
@@ -209,11 +204,8 @@ export const authRoutes: FastifyPluginAsync<{
     }
     recordLoginAttempt(ip, true);
     const ts = Date.now().toString();
-    const sig = crypto
-      .createHmac('sha256', manager.adminPassword)
-      .update(ts)
-      .digest('hex');
-    const token = `${ts}.${sig}`;
+    const randomPart = crypto.randomBytes(32).toString('hex');
+    const token = `${ts}.${randomPart}`;
     sessions.add(token);
     saveSessions();
     reply.header('Set-Cookie', `ctyun_admin_token=${encodeURIComponent(token)}; Path=/; HttpOnly; SameSite=Lax; Max-Age=${30 * 24 * 3600}`);
@@ -242,9 +234,8 @@ export const authRoutes: FastifyPluginAsync<{
   fastify.post('/api/auth/password', async (request: FastifyRequest<{ Body: { newPassword?: string } }>, reply: FastifyReply) => {
     const body = request.body || {};
     manager.adminPassword = body.newPassword ? body.newPassword.trim() : '';
-    manager.saveToDisk();
-    sessions.clear();
-    saveSessions();
+    manager.saveToDisk(true);
+    authContext.invalidateAllSessions();
     manager.addLog('info', manager.adminPassword ? '已更新控制台管理密码' : '已取消控制台管理密码', {});
     return sendSuccess(reply, null, manager.adminPassword ? '管理密码已更新' : '已取消管理密码');
   });

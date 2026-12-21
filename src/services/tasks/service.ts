@@ -25,6 +25,7 @@ export interface TasksHost {
   notifyStatusChange(): void;
   cacheTodayPoints(accountName: string, points: number, date: string, summary: PointsSummary): void;
   setTodayPoints(accountName: string, points: number): void;
+  markSessionExpired(accountName: string, reason?: string): void;
 }
 
 /**
@@ -187,6 +188,7 @@ export class TasksService {
         return this.host.rewardsCache;
       } catch (err) {
         if (isSessionExpiredError(err)) {
+          this.host.markSessionExpired(candidate, errorText(err));
           sessionError = err;
           continue;
         }

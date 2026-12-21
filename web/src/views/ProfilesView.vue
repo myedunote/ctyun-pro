@@ -57,15 +57,21 @@ async function submitAccountRename(newName: string) {
   await store.renameAccount(renameOldName.value, newName);
 }
 
-// 重新登录：优先复用已保存密码；需要图形验证码时打开账号弹窗走完整登录流程
+// 重新登录：优先复用已保存密码；需要验证码/短信绑定/输入密码时自动打开弹窗走完整登录流程
 const reloginLoading = ref<string | null>(null);
 async function relogin(account: any) {
   if (reloginLoading.value) return;
   reloginLoading.value = account.name;
   try {
     const res = await store.reloginAccount(account.name);
-    if (!res.ok && res.needCaptcha) {
-      toast.info('官方要求图形验证码，请在弹窗中完成登录');
+    if (!res.ok && (res.needCaptcha || res.needSms || res.needPassword)) {
+      if (res.needCaptcha) {
+        toast.info('需要图形验证码，请在弹窗中完成登录');
+      } else if (res.needSms) {
+        toast.info('设备未绑定，请在弹窗中完成短信验证');
+      } else {
+        toast.info('未保存历史密码，请在弹窗中输入密码或扫码登录');
+      }
       store.openAddModal(account.name, account.user);
     }
   } finally {

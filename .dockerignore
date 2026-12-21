@@ -6,6 +6,7 @@ dist
 **/dist
 release-bin
 data
+backups
 src/embedded-web.ts
 *.log
 *.bak*

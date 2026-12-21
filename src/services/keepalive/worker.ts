@@ -2,6 +2,7 @@ import WebSocket from 'ws';
 import { errorText } from '../../infra/http.js';
 import { Protocol, ClinkMsgType } from '../../clink/protocol.js';
 import { DEFAULT_CLINK_WS_HOST, type Desktop, type DesktopInfo, type LoginInfo } from '../../ctyun/client.js';
+import { isSessionExpiredError, looksLikeSessionExpired } from '../../ctyun/errors.js';
 
 /**
  * 活跃心跳间隔 (响应驱动)
@@ -25,6 +26,7 @@ export interface KeepAliveWorkerOptions {
   onPreempted?: (code: number, reason: string) => void;
   onHeartbeat?: () => void;
   onRefreshInfo?: () => Promise<DesktopInfo | null>;
+  onSessionExpired?: (reason: string) => void;
   onLog?: (
     level: 'info' | 'warn' | 'error' | 'success',
     msg: string,
@@ -339,6 +341,14 @@ export class KeepAliveWorker {
         }
       } catch (e) {
         const msg = errorText(e);
+        // 40010 登录态失效：禁止每 30 秒无限轰炸官方调度中心，立即停止当前重连并上报统一失效入口
+        if (isSessionExpiredError(e) || looksLikeSessionExpired(msg)) {
+          this.log('warn', `申请连接凭据遇登录态失效，已暂停保活重连等待刷新凭证: ${msg}`);
+          this.isReconnecting = false;
+          this.stop();
+          this.options.onSessionExpired?.(msg);
+          return;
+        }
         // 申请凭据失败按 5s -> 10s -> 20s -> 30s 退避，避免网络瞬断时高频轰炸官方调度中心
         this.consecutiveFailures++;
         const retryDelay = this.consecutiveFailures <= 1 ? 5000

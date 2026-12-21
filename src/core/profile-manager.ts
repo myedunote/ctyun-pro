@@ -5,6 +5,7 @@ import {
   type LoginInfo,
   type PowerOperation,
 } from '../ctyun/client.js';
+import { isSessionExpiredError, looksLikeSessionExpired } from '../ctyun/errors.js';
 import { KeepaliveService } from '../services/keepalive/service.js';
 import { WatchdogService } from '../services/watchdog/service.js';
 import { Logger, type LogItem, type LogLevel, type LogMeta } from '../infra/logger.js';
@@ -27,6 +28,9 @@ export { type ManagedAccount } from '../types.js';
 
 /** Web 避让心跳续期水位：代理页每 5s 心跳续期，剩余 >285s 视为活跃期（容忍 2 次丢包），不展示恢复倒计时 */
 const WEB_YIELD_COUNTDOWN_THRESHOLD_SEC = 285;
+
+/** 自动重新登录冷却时长（5 分钟，避免被顶号/设备上限场景反复循环轰炸） */
+const AUTO_RELOGIN_COOLDOWN_MS = 5 * 60 * 1000;
 
 /** 官方桌面数据 → 托管态 (保留既有运行状态与心跳) */
 function mergeDesktopState(d: Desktop, old?: ManagedDesktopState): ManagedDesktopState {
@@ -154,6 +158,7 @@ export class ProfileManager {
         const st = store.states.get(name);
         if (st) st.todayPoints = points;
       },
+      markSessionExpired: (name, reason) => this.markSessionExpired(name, reason),
     });
 
     this.powerTracker = new DesktopPowerTracker(this.logger, {
@@ -193,6 +198,11 @@ export class ProfileManager {
       if (this.isManualShutdown(targetCode) || this.isManualShutdown(String(desktopId))) return;
       if (this.isWebUserActive(targetCode) || this.isWebUserActive(String(desktopId))) return;
       this.watchdogService.startWatchdog(accountName, targetCode);
+    });
+
+    // 保活连接刷票遇 40010 → 统一走登录态失效入口，避免 30s 无限重试轰炸
+    this.keepaliveService.on('session:expired', ({ accountName, reason }) => {
+      this.markSessionExpired(accountName, reason);
     });
   }
 
@@ -549,6 +559,7 @@ export class ProfileManager {
         try {
           message = await client.operateDesktop(requestApiDesktopId, primaryOp, targetObjType, backupUrl);
         } catch (firstErr) {
+          if (isSessionExpiredError(firstErr)) throw firstErr;
           const firstErrMsg = errorText(firstErr);
           if (firstErrMsg.includes('已运行') || firstErrMsg.includes('已经处于') || firstErrMsg.includes('已在运行')) {
             message = '云电脑已处于运行可用状态';
@@ -556,11 +567,13 @@ export class ProfileManager {
             try {
               message = await client.operateDesktop(requestApiDesktopId, fallbackOp, targetObjType, backupUrl);
             } catch (secondErr) {
+              if (isSessionExpiredError(secondErr)) throw secondErr;
               // 两路信令均失败时，借 connectDesktop 触发官方云端 goingRetry 拉起
               try {
                 await client.connectDesktop(desktop.desktopCode || desktop.desktopId, targetObjType);
                 message = '云电脑拉起请求已触发，正在建立连接...';
-              } catch {
+              } catch (connectErr) {
+                if (isSessionExpiredError(connectErr)) throw connectErr;
                 throw secondErr;
               }
             }
@@ -578,6 +591,9 @@ export class ProfileManager {
       desktop.status = 'stopped';
       desktop.useStatusText = '操作失败';
       this.notifyStatusChange();
+      if (isSessionExpiredError(error)) {
+        this.markSessionExpired(accountName, errorText(error));
+      }
       throw error;
     }
   }
@@ -609,6 +625,8 @@ export class ProfileManager {
     this.keepaliveService.stopWorkers(realOldName);
     this.watchdogService.stopWatchdogsForAccount(realOldName);
 
+    // 注：expiredNotifiedAccounts / lastAutoReloginAt / reloginInFlight 均以不可变 acc.id 为主键，
+    // 重命名后无需搬移键名，彻底避免重登进行中重命名导致锁残留或凭证写丢。
     const { acc: renamed, client } = this.store.rename(realOldName, trimmed);
     this.powerTracker.renameAccount(realOldName, trimmed);
 
@@ -669,8 +687,20 @@ export class ProfileManager {
 
   /** 常见密码登录是否具备自动重登条件（需要已保存密码与稳定 deviceCode） */
   public canAutoRelogin(accountName: string): boolean {
-    const acc = this.store.accounts.get(accountName);
+    const acc = this.store.getAccount(accountName);
     return Boolean(acc && acc.passwordEnc);
+  }
+
+  /** 获取账号不可变内部状态主键（优先 acc.id，避免重命名造成锁/冷却/去重漂移） */
+  private resolveAccountKey(accountName: string): string {
+    return this.store.getAccount(accountName)?.id || accountName;
+  }
+
+  /** 判断账号是否处于自动重新登录冷却期 */
+  private isAutoReloginCoolingDown(accountName: string): boolean {
+    const key = this.resolveAccountKey(accountName);
+    const lastAt = this.lastAutoReloginAt.get(key) || 0;
+    return Date.now() - lastAt < AUTO_RELOGIN_COOLDOWN_MS;
   }
 
   /**
@@ -693,6 +723,7 @@ export class ProfileManager {
     }
     state.status = 'online';
     state.lastError = '';
+    this.expiredNotifiedAccounts.delete(this.resolveAccountKey(accountName));
     this.expiredNotifiedAccounts.delete(accountName);
     this.saveToDisk(true);
     this.notifyStatusChange();
@@ -717,9 +748,12 @@ export class ProfileManager {
    */
   private async passwordLogin(accountName: string, user: string, password: string, captchaCode?: string): Promise<LoginInfo> {
     const client = this.getClient(accountName);
+    const prevLoginInfo = client.loginInfo;
     const challenge = await client.getChallengeData();
     const loginInfo = await client.login(user, password, challenge, captchaCode);
     if (!loginInfo.bondedDevice) {
+      // 回滚半成品未绑定会话，避免失败后内存 client.loginInfo 与 acc.loginInfo 不一致
+      client.loginInfo = prevLoginInfo;
       const err = new Error('登录成功但设备未绑定，需要短信验证码') as Error & { needSms?: boolean };
       err.needSms = true;
       throw err;
@@ -736,48 +770,56 @@ export class ProfileManager {
    * - 5 分钟内不重复自动尝试，避免失效循环轰炸。
    */
   public async autoRelogin(accountName: string): Promise<boolean> {
-    const inFlight = this.reloginInFlight.get(accountName);
+    const acc = this.store.getAccount(accountName);
+    if (!acc) return false;
+    const lockKey = acc.id || acc.name;
+
+    const inFlight = this.reloginInFlight.get(lockKey);
     if (inFlight) return inFlight;
 
-    const lastAt = this.lastAutoReloginAt.get(accountName) || 0;
-    if (Date.now() - lastAt < 5 * 60 * 1000) return false;
+    if (this.isAutoReloginCoolingDown(lockKey)) return false;
 
     const task = (async () => {
-      const acc = this.store.accounts.get(accountName);
-      if (!acc) return false;
-      const password = this.getStoredPassword(accountName);
+      const currentAcc = this.store.getAccount(lockKey);
+      if (!currentAcc) return false;
+      const currentName = currentAcc.name;
+      const password = this.getStoredPassword(currentName);
       if (!password) {
-        this.markSessionExpired(accountName, '未保存登录密码，无法自动重新登录，请手动重新登录', { allowAutoRelogin: false });
+        this.markSessionExpired(currentName, '未保存登录密码，无法自动重新登录，请手动重新登录', { allowAutoRelogin: false });
         return false;
       }
-      this.lastAutoReloginAt.set(accountName, Date.now());
+      this.lastAutoReloginAt.set(lockKey, Date.now());
       try {
-        this.logger.addLog('info', '检测到登录态失效，正在尝试自动重新登录...', { account: accountName });
-        const loginInfo = await this.passwordLogin(accountName, acc.user, password);
-        this.applyFreshLogin(accountName, loginInfo, 'auto');
+        this.logger.addLog('info', '检测到登录态失效，正在尝试自动重新登录...', { account: currentName });
+        const loginInfo = await this.passwordLogin(currentName, currentAcc.user, password);
+        const latestName = this.store.getAccount(lockKey)?.name || currentName;
+        this.applyFreshLogin(latestName, loginInfo, 'auto');
         return true;
       } catch (e: any) {
+        const latestName = this.store.getAccount(lockKey)?.name || currentName;
         const needCaptcha = Boolean(e?.needCaptcha);
         const needSms = Boolean(e?.needSms);
         const msg = errorText(e);
         if (needCaptcha || needSms) {
           this.logger.addLog('warn', `自动重新登录被阻挡 (${needCaptcha ? '需要图形验证码' : '设备未绑定需短信'}): ${msg}`, {
-            account: accountName,
+            account: latestName,
           });
-          this.markSessionExpired(accountName, `${msg}，请手动重新登录完成验证`, { allowAutoRelogin: false });
+          this.markSessionExpired(latestName, `${msg}，请手动重新登录完成验证`, { allowAutoRelogin: false });
         } else {
-          this.logger.addLog('warn', `自动重新登录失败: ${msg}`, { account: accountName });
-          this.markSessionExpired(accountName, msg, { allowAutoRelogin: false });
+          this.logger.addLog('warn', `自动重新登录失败: ${msg}`, { account: latestName });
+          this.markSessionExpired(latestName, msg, { allowAutoRelogin: false });
         }
         return false;
       }
     })();
 
-    this.reloginInFlight.set(accountName, task);
+    this.reloginInFlight.set(lockKey, task);
     try {
       return await task;
     } finally {
-      this.reloginInFlight.delete(accountName);
+      if (this.reloginInFlight.get(lockKey) === task) {
+        this.reloginInFlight.delete(lockKey);
+      }
     }
   }
 
@@ -785,40 +827,75 @@ export class ProfileManager {
    * 手动重新登录（控制台「重新登录」按钮 / 接口调用）
    *
    * 可传入新密码或复用已保存的加密密码；若官方要求图形验证码，可携带 captchaCode 重试。
+   * 与 autoRelogin 共享 reloginInFlight 互斥锁（以不可变 acc.id 为 key，循环等待直到真正拿锁），
+   * 避免并发互相顶号、重命名死锁或触发风控验证码。
    */
   public async reloginAccount(
     accountName: string,
     options: { password?: string; captchaCode?: string } = {},
-  ): Promise<{ ok: boolean; needCaptcha?: boolean; message: string }> {
-    const acc = this.store.accounts.get(accountName);
-    if (!acc) return { ok: false, message: '账号不存在' };
+  ): Promise<{ ok: boolean; needCaptcha?: boolean; needSms?: boolean; needPassword?: boolean; message: string }> {
+    const initialAcc = this.store.getAccount(accountName);
+    if (!initialAcc) return { ok: false, message: '账号不存在' };
+    const lockKey = initialAcc.id || initialAcc.name;
 
-    const password = options.password || this.getStoredPassword(accountName);
-    if (!password) {
-      return { ok: false, message: '未提供登录密码，且本地未保存历史密码，请先输入密码' };
+    while (this.reloginInFlight.has(lockKey)) {
+      const existingInFlight = this.reloginInFlight.get(lockKey);
+      if (!existingInFlight) break;
+      const ok = await existingInFlight.catch(() => false);
+      if (ok && !options.password) {
+        return { ok: true, message: '重新登录已完成，登录凭证已更新' };
+      }
     }
 
+    const acc = this.store.getAccount(lockKey);
+    if (!acc) return { ok: false, message: '账号不存在' };
+    const currentName = acc.name;
+
+    const password = options.password || this.getStoredPassword(currentName);
+    if (!password) {
+      return {
+        ok: false,
+        needPassword: true,
+        message: '未提供登录密码，且本地未保存历史密码，请先输入密码',
+      };
+    }
+
+    let resolveLock!: (ok: boolean) => void;
+    const lockPromise = new Promise<boolean>((resolve) => {
+      resolveLock = resolve;
+    });
+    this.reloginInFlight.set(lockKey, lockPromise);
+
+    let succeeded = false;
     try {
-      this.logger.addLog('info', '正在手动重新登录...', { account: accountName });
-      const loginInfo = await this.passwordLogin(accountName, acc.user, password, options.captchaCode);
+      this.logger.addLog('info', '正在手动重新登录...', { account: currentName });
+      const loginInfo = await this.passwordLogin(currentName, acc.user, password, options.captchaCode);
+      const latestName = this.store.getAccount(lockKey)?.name || currentName;
       // 登录成功：若提供了新密码则更新本地密文
-      if (options.password) this.storePassword(accountName, options.password);
-      this.applyFreshLogin(accountName, loginInfo, 'manual');
+      if (options.password) this.storePassword(latestName, options.password);
+      this.applyFreshLogin(latestName, loginInfo, 'manual');
+      succeeded = true;
       return { ok: true, message: '重新登录成功，登录凭证已更新' };
     } catch (e: any) {
+      const latestName = this.store.getAccount(lockKey)?.name || currentName;
       const needCaptcha = Boolean(e?.needCaptcha);
       const needSms = Boolean(e?.needSms);
       const msg = errorText(e);
       if (needCaptcha) {
-        this.logger.addLog('warn', `重新登录需要图形验证码: ${msg}`, { account: accountName });
-        return { ok: false, needCaptcha: true, message: msg };
+        this.logger.addLog('warn', `重新登录需要图形验证码: ${msg}`, { account: latestName });
+        return { ok: false, needCaptcha: true, needSms: false, message: msg };
       }
       if (needSms) {
-        this.logger.addLog('warn', `重新登录需要短信绑定验证: ${msg}`, { account: accountName });
-        return { ok: false, needCaptcha: false, message: msg };
+        this.logger.addLog('warn', `重新登录需要短信绑定验证: ${msg}`, { account: latestName });
+        return { ok: false, needCaptcha: false, needSms: true, message: msg };
       }
-      this.logger.addLog('warn', `重新登录失败: ${msg}`, { account: accountName });
-      return { ok: false, needCaptcha: false, message: msg };
+      this.logger.addLog('warn', `重新登录失败: ${msg}`, { account: latestName });
+      return { ok: false, needCaptcha: false, needSms: false, message: msg };
+    } finally {
+      if (this.reloginInFlight.get(lockKey) === lockPromise) {
+        this.reloginInFlight.delete(lockKey);
+      }
+      resolveLock(succeeded);
     }
   }
 
@@ -831,32 +908,47 @@ export class ProfileManager {
    * 注意：本方法只改状态与告警，不主动停止保活 Worker（clink 长连与签名接口无关）。
    */
   public markSessionExpired(accountName: string, reason?: string, options: { allowAutoRelogin?: boolean } = {}): void {
-    const state = this.store.states.get(accountName);
+    const acc = this.store.getAccount(accountName);
+    const resolvedName = acc?.name || accountName;
+    const accountKey = acc?.id || resolvedName;
+    const state = this.store.states.get(resolvedName);
     const detail = reason || '当前登录信息已过期，请重新登录（官方 code 40010）';
     const allowAuto = options.allowAutoRelogin !== false;
 
+    let statusChanged = false;
     if (state) {
-      const changed = state.status !== 'login_needed';
+      statusChanged = state.status !== 'login_needed';
       state.status = 'login_needed';
       state.lastError = detail;
-      if (changed) {
-        this.logger.addLog('warn', '账号登录态已失效，已跳过今日自动任务，请在控制台重新登录', { account: accountName });
+      if (statusChanged) {
+        this.logger.addLog('warn', '账号登录态已失效，已跳过今日自动任务，请在控制台重新登录', { account: resolvedName });
         this.notifyStatusChange();
       }
     }
 
-    // 优先尝试自动重新登录：仅在已保存加密密码、且未在自动重登流程中时触发一次
-    if (allowAuto && !this.reloginInFlight.has(accountName) && this.canAutoRelogin(accountName)) {
-      void this.autoRelogin(accountName).catch(() => {});
-      return;
+    // 优先尝试自动重新登录：在途去重；未在冷却期内触发一次自动重登；
+    // 冷却期内不再静默吞掉，而是仅在状态首次切换时记录日志防刷屏，并继续下发去重 Webhook 告警。
+    if (allowAuto && this.canAutoRelogin(resolvedName)) {
+      if (this.reloginInFlight.has(accountKey)) {
+        return;
+      }
+      if (!this.isAutoReloginCoolingDown(accountKey)) {
+        void this.autoRelogin(resolvedName).catch(() => {});
+        return;
+      }
+      if (statusChanged) {
+        this.logger.addLog('warn', '自动重新登录处于 5 分钟冷却期，本次跳过自动重试并转为人工处理', {
+          account: resolvedName,
+        });
+      }
     }
 
-    if (this.webhookUrl && !this.expiredNotifiedAccounts.has(accountName)) {
-      this.expiredNotifiedAccounts.add(accountName);
+    if (this.webhookUrl && !this.expiredNotifiedAccounts.has(accountKey)) {
+      this.expiredNotifiedAccounts.add(accountKey);
       NotifyService.sendNotification(
         this.webhookUrl,
-        `天翼云电脑 - [${accountName}] 登录态失效告警`,
-        `账号: ${accountName}\n错误: ${detail}\n状态: 登录凭证已失效或被踢出（官方 code 40010），已跳过今日自动任务。\n请尽快登录 Web 控制台重新登录（或扫码登录）该账号！`,
+        `天翼云电脑 - [${resolvedName}] 登录态失效告警`,
+        `账号: ${resolvedName}\n错误: ${detail}\n状态: 登录凭证已失效或被踢出（官方 code 40010），已跳过今日自动任务。\n请尽快登录 Web 控制台重新登录（或扫码登录）该账号！`,
       ).catch(() => {});
     }
   }
@@ -872,26 +964,24 @@ export class ProfileManager {
       list = await client.getDesktopList();
     } catch (err) {
       const errMsg = errorText(err);
-      state.status = 'error';
-      state.lastError = errMsg;
       this.logger.addLog('error', `拉取云电脑列表失败: ${errMsg}`, { account: accountName });
 
-      const lowerMsg = errMsg.toLowerCase();
       const isAuthFailure =
-        lowerMsg.includes('登录') ||
-        lowerMsg.includes('token') ||
-        lowerMsg.includes('401') ||
-        lowerMsg.includes('40010') ||
-        lowerMsg.includes('过期') ||
-        lowerMsg.includes('失效') ||
-        lowerMsg.includes('重新登录');
+        isSessionExpiredError(err) ||
+        looksLikeSessionExpired(errMsg) ||
+        /\b401\b|未登录|登录过期|凭证已?失效|会话已?过期/i.test(errMsg);
       if (isAuthFailure) {
-        // 统一走登录态失效入口：置 login_needed + 去重告警（原内联逻辑已抽到 markSessionExpired）
+        // 统一走登录态失效入口：不先覆写为 error，确保已处 login_needed 时去重日志与通知正常工作
         this.markSessionExpired(accountName, errMsg);
+      } else {
+        state.status = 'error';
+        state.lastError = errMsg;
+        this.notifyStatusChange();
       }
       return;
     }
 
+    this.expiredNotifiedAccounts.delete(this.resolveAccountKey(accountName));
     this.expiredNotifiedAccounts.delete(accountName);
 
     // 会话已恢复（重新登录后或早期误标）：复位失效状态，避免徽标长期卡在「需重新登录」
@@ -948,30 +1038,40 @@ export class ProfileManager {
 
     if (config.loginInfo) {
       // 重新登录成功：清除失效去重标记，保证下次失效仍能告警
+      this.expiredNotifiedAccounts.delete(this.resolveAccountKey(name));
       this.expiredNotifiedAccounts.delete(name);
-      // 新凭证已生效：复位为 online 并清除 lastError
+      const isUnbonded = config.loginInfo.bondedDevice === false;
+      // 新凭证已生效：未绑定设备置 need_sms，否则复位为 online 并清除 lastError
       const state = this.store.states.get(name);
       if (state) {
-        state.status = 'online';
+        state.status = isUnbonded ? 'need_sms' : 'online';
         state.lastError = '';
       }
-      void (async () => {
-        try {
-          await this.getPointsAndTasks(name);
-        } catch (e) {
-          this.logger.addLog('warn', `后台同步提示: ${errorText(e)}`, { account: name });
-        } finally {
-          this.notifyStatusChange();
-        }
-      })();
+      if (!isUnbonded) {
+        void (async () => {
+          try {
+            await this.getPointsAndTasks(name);
+          } catch (e) {
+            this.logger.addLog('warn', `后台同步提示: ${errorText(e)}`, { account: name });
+          } finally {
+            this.notifyStatusChange();
+          }
+        })();
+      }
     }
   }
 
   public removeAccount(name: string): void {
+    const accountKey = this.resolveAccountKey(name);
     this.powerTracker.clearForAccount(name);
     this.keepaliveService.stopWorkers(name);
     this.watchdogService.stopWatchdogsForAccount(name);
+    this.expiredNotifiedAccounts.delete(accountKey);
     this.expiredNotifiedAccounts.delete(name);
+    this.lastAutoReloginAt.delete(accountKey);
+    this.lastAutoReloginAt.delete(name);
+    this.reloginInFlight.delete(accountKey);
+    this.reloginInFlight.delete(name);
     this.reloadDesktopsPromises.delete(name);
     this.store.remove(name);
     this.saveToDisk();
@@ -1020,7 +1120,8 @@ export class ProfileManager {
   public importConfigSafe(data: unknown): { importedAccounts: number } {
     const res = this.store.importConfigSafe(data);
     if (res.webhookUrl !== undefined) this.webhookUrl = res.webhookUrl;
-    this.saveToDisk();
+    this.saveToDisk(true);
+    this.notifyStatusChange();
     return { importedAccounts: res.importedAccounts };
   }
 

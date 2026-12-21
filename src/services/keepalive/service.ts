@@ -1,6 +1,7 @@
 import { EventEmitter } from 'events';
 import { errorText } from '../../infra/http.js';
 import { normalizeDesktopState, normalizeUseStatusText, type CtYunClient, type Desktop, type DesktopInfo } from '../../ctyun/client.js';
+import { isSessionExpiredError, looksLikeSessionExpired } from '../../ctyun/errors.js';
 import { KeepAliveWorker } from './worker.js';
 import type { Logger } from '../../infra/logger.js';
 import type { ManagedDesktopState } from '../../types.js';
@@ -229,12 +230,24 @@ export class KeepaliveService extends EventEmitter {
             this.logger.addLog('info', '唤醒指令已发送，等待启动就绪 (最长 5 分钟)', { account: accountName, desktop: dName });
             cmdSent = true;
           } catch (e) {
+            if (isSessionExpiredError(e)) {
+              const msg = errorText(e);
+              this.logger.addLog('warn', `唤醒遇登录态失效，中止同步: ${msg}`, { account: accountName, desktop: dName });
+              this.emit('session:expired', { accountName, reason: msg });
+              return;
+            }
             try {
               await client.operateDesktop(d.desktopId, 'on', d.objType, backupUrl);
               this.logger.addLog('info', '唤醒被拒 (实例实为关机)，已回退发送开机指令，等待启动就绪 (最长 5 分钟)', { account: accountName, desktop: dName });
               isSleep = false;
               cmdSent = true;
             } catch (e2) {
+              if (isSessionExpiredError(e2)) {
+                const msg = errorText(e2);
+                this.logger.addLog('warn', `开机回退遇登录态失效，中止同步: ${msg}`, { account: accountName, desktop: dName });
+                this.emit('session:expired', { accountName, reason: msg });
+                return;
+              }
               this.logger.addLog('error', `唤醒失败: ${errorText(e)}；开机回退亦失败: ${errorText(e2)}`, { account: accountName, desktop: dName });
             }
           }
@@ -245,12 +258,24 @@ export class KeepaliveService extends EventEmitter {
             this.logger.addLog('info', '开机指令已发送，等待启动就绪 (最长 5 分钟)', { account: accountName, desktop: dName });
             cmdSent = true;
           } catch (e) {
+            if (isSessionExpiredError(e)) {
+              const msg = errorText(e);
+              this.logger.addLog('warn', `开机遇登录态失效，中止同步: ${msg}`, { account: accountName, desktop: dName });
+              this.emit('session:expired', { accountName, reason: msg });
+              return;
+            }
             try {
               await client.operateDesktop(d.desktopId, 'awake', d.objType, backupUrl);
               this.logger.addLog('info', '开机被拒 (实例实为休眠)，已回退发送唤醒指令，等待启动就绪 (最长 5 分钟)', { account: accountName, desktop: dName });
               isSleep = true;
               cmdSent = true;
             } catch (e2) {
+              if (isSessionExpiredError(e2)) {
+                const msg = errorText(e2);
+                this.logger.addLog('warn', `唤醒回退遇登录态失效，中止同步: ${msg}`, { account: accountName, desktop: dName });
+                this.emit('session:expired', { accountName, reason: msg });
+                return;
+              }
               this.logger.addLog('error', `开机失败: ${errorText(e)}；唤醒回退亦失败: ${errorText(e2)}`, { account: accountName, desktop: dName });
             }
           }
@@ -303,6 +328,11 @@ export class KeepaliveService extends EventEmitter {
               }
             } catch (pollErr) {
               const errMsg = errorText(pollErr);
+              if (isSessionExpiredError(pollErr) || looksLikeSessionExpired(errMsg)) {
+                this.logger.addLog('warn', `状态轮询遇登录态失效，中止等待: ${errMsg}`, { account: accountName, desktop: dName });
+                this.emit('session:expired', { accountName, reason: errMsg });
+                return;
+              }
               this.logger.addLog('warn', `状态轮询异常 (第 ${attempt}/${MAX_ATTEMPTS} 次): ${errMsg}`, { account: accountName, desktop: dName });
             }
           }
@@ -321,6 +351,11 @@ export class KeepaliveService extends EventEmitter {
         info = await client.connectDesktop(d);
       } catch (err) {
         const msg = errorText(err);
+        if (isSessionExpiredError(err) || looksLikeSessionExpired(msg)) {
+          this.logger.addLog('warn', `申请连接凭据遇登录态失效，中止同步: ${msg}`, { account: accountName, desktop: dName });
+          this.emit('session:expired', { accountName, reason: msg });
+          return;
+        }
         this.logger.addLog('error', `申请连接凭据失败: ${msg}`, { account: accountName, desktop: dName });
       }
 
@@ -377,6 +412,9 @@ export class KeepaliveService extends EventEmitter {
               return newInfo;
             }
             throw new Error('调度中心未返回有效网关凭据');
+          },
+          onSessionExpired: (reason) => {
+            this.emit('session:expired', { accountName, reason });
           },
         });
 
